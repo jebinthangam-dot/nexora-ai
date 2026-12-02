@@ -1,0 +1,18 @@
+# Dependencies & Build Output
+node_modules/
+dist/
+
+# Local SQLite database & WAL files
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS Files
+*.log
+.DS_Store
+Thumbs.db
