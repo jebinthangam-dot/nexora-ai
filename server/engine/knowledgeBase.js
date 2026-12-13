@@ -721,7 +721,7 @@ export const KNOWLEDGE_BASE = [
   // ==================== INDIAN EDUCATION & CAREER DEGREES ====================
   {
     id: 'mca-degree',
-    domain: 'career',
+    domain: 'education',
     aliases: ['mca', 'master of computer applications', 'mca degree', 'nit mca'],
     name: 'MCA (Master of Computer Applications)',
     category: 'Postgraduate Technical Degree (India)',
@@ -762,7 +762,7 @@ export const KNOWLEDGE_BASE = [
   },
   {
     id: 'mba-degree',
-    domain: 'career',
+    domain: 'education',
     aliases: ['mba', 'master of business administration', 'mba degree', 'iim mba', 'pgdm'],
     name: 'MBA (Master of Business Administration)',
     category: 'Postgraduate Management & Leadership Degree (India)',
@@ -803,7 +803,7 @@ export const KNOWLEDGE_BASE = [
   },
   {
     id: 'mtech-degree',
-    domain: 'career',
+    domain: 'education',
     aliases: ['mtech', 'm.tech', 'm tech', 'master of technology', 'iit mtech'],
     name: 'M.Tech (IIT / NIT via GATE)',
     category: 'Research & Specialized Engineering Degree (India)',
@@ -841,7 +841,7 @@ export const KNOWLEDGE_BASE = [
   },
   {
     id: 'btech-cse',
-    domain: 'career',
+    domain: 'education',
     aliases: ['btech', 'b.tech', 'btech cse', 'b.tech cse', 'be cse'],
     name: 'B.Tech / B.E. (Computer Science)',
     category: 'Undergraduate Engineering Degree (India)',
@@ -872,7 +872,7 @@ export const KNOWLEDGE_BASE = [
   },
   {
     id: 'bca-degree',
-    domain: 'career',
+    domain: 'education',
     aliases: ['bca', 'bachelor of computer applications'],
     name: 'BCA (Bachelor of Computer Applications)',
     category: 'Undergraduate CS & Applications Degree (India)',
@@ -932,7 +932,7 @@ export const KNOWLEDGE_BASE = [
   },
   {
     id: 'himalayan-450',
-    domain: 'vehicle',
+    domain: 'transportation',
     aliases: ['royal enfield himalayan 450', 'himalayan 450', 're himalayan 450', 'himalayan'],
     name: 'Royal Enfield Himalayan 450',
     category: 'Adventure Touring Motorcycle (India)',
@@ -960,7 +960,7 @@ export const KNOWLEDGE_BASE = [
   },
   {
     id: 'ktm-390-adventure',
-    domain: 'vehicle',
+    domain: 'transportation',
     aliases: ['ktm 390 adventure', 'ktm adventure 390', '390 adventure'],
     name: 'KTM 390 Adventure',
     category: 'High-Performance Adventure Bike (India)',

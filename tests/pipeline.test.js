@@ -12,7 +12,21 @@ import { computeWeightedScoring } from '../server/engine/weightedScoring.js';
 import { runDecisionPipeline, reweightAnalysis } from '../server/engine/pipeline.js';
 import { extractStructuredFactsFromText, runAutonomousOptionWorker } from '../server/engine/aiWorker.js';
 import { findCuratedMatch } from '../server/engine/knowledgeBase.js';
-import { cleanSearchQuery, fetchWikipediaDetailed, parseQuestionIntent, extractFactFromInfobox } from '../server/engine/webSearch.js';
+import {
+  cleanSearchQuery,
+  fetchWikipediaDetailed,
+  parseQuestionIntent,
+  extractFactFromInfobox,
+  fetchOpenAlexKnowledge,
+  fetchCrossrefWorks,
+  fetchPubMedArticles,
+  buildVerifiedCitations,
+  clearWebSearchCache,
+} from '../server/engine/webSearch.js';
+import { DecisionDatabase } from '../server/db/database.js';
+import { validateCriteria } from '../server/engine/criteriaValidator.js';
+import { APPLICABILITY_STATE } from '../server/engine/applicabilityEngine.js';
+import { analyzeIntent } from '../server/engine/intentAnalyzer.js';
 import { buildGeminiRequest } from '../server/engine/geminiClient.js';
 import { createServer } from '../server/index.js';
 
@@ -25,11 +39,15 @@ function invokeExpress(app, method, url, body = null) {
     const payload = body !== null ? Buffer.from(JSON.stringify(body), 'utf8') : null;
 
     const socket = new Duplex({
+      allowHalfOpen: true,
+      autoDestroy: false,
       read() {},
       write(_chunk, _enc, cb) {
         cb();
       },
     });
+    // Prevent Node 24 IncomingMessage EOF from tearing down the mock socket before SSE/streaming finishes
+    socket.destroy = () => {};
 
     const req = new http.IncomingMessage(socket);
     req.method = method;
@@ -352,27 +370,6 @@ describe('Nexora AI REST API & SQLite Persistence', () => {
     assert.equal(mgmtAnalyzeRes.status, 200);
     assert.equal(mgmtAnalyzeRes.body.recommendation.recommendedOption, 'MBA (Master of Business Administration)');
 
-    // Verify Gemini/ChatGPT-style AI Search endpoint (/api/chat)
-    const chatRes = await invokeExpress(app, 'POST', '/api/chat', {
-      query: 'Compare MCA vs MBA for a CS student',
-      enableWebResearch: false,
-    });
-    assert.equal(chatRes.status, 200);
-    assert.ok(chatRes.body.reply.includes('| Feature |'));
-    assert.ok(chatRes.body.reply.includes('MCA'));
-    assert.ok(chatRes.body.reply.includes('MBA'));
-    assert.ok(Array.isArray(chatRes.body.suggestedCompareOptions));
-    assert.equal(chatRes.body.suggestedCompareOptions.length, 2);
-    assert.ok(Array.isArray(chatRes.body.followUpPrompts) && chatRes.body.followUpPrompts.length >= 2);
-
-    const bestPhoneRes = await invokeExpress(app, 'POST', '/api/chat', {
-      query: 'Best 5G phone under ₹75,000',
-      enableWebResearch: false,
-    });
-    assert.equal(bestPhoneRes.status, 200);
-    assert.ok(bestPhoneRes.body.reply.includes('| Option | India Price |'));
-    assert.ok(bestPhoneRes.body.reply.includes('OnePlus 13'));
-
     // Verify all-sector coverage: Finance, Productivity, Live Preview, and Bookmark/Notes PATCH
     const previewRes = await invokeExpress(app, 'POST', '/api/preview', {
       alternatives: ['Zerodha', 'Groww'],
@@ -405,7 +402,7 @@ describe('Nexora AI REST API & SQLite Persistence', () => {
     assert.equal(prodRes.domain, 'productivity');
   });
 
-  it('AI Search accurately routes queries without hijacking activeAnalysis, wrong categories, or Wikipedia ordering', async () => {
+  it('matches curated knowledge base safely, parses comparison inputs cleanly, and preserves Wikipedia ordering', async () => {
     // 1. Model numbers must not cross-match in KB
     assert.equal(findCuratedMatch('Pixel 8 Pro'), null);
     assert.equal(findCuratedMatch('iPhone 15'), null);
@@ -417,60 +414,7 @@ describe('Nexora AI REST API & SQLite Persistence', () => {
     const choiceOr = processInput({ description: 'MCA or MBA', alternatives: [] });
     assert.deepEqual(choiceOr.entities.alternatives, ['MCA', 'MBA']);
 
-    // 3. Active comparison must NOT hijack unrelated search queries
-    const activeEv = await runDecisionPipeline({
-      alternatives: ['Tata Nexon EV', 'MG Windsor EV'],
-      description: 'Choosing an EV in India',
-      options: { enableWebResearch: false },
-    });
-
-    const unrelatedWithBest = await invokeExpress(app, 'POST', '/api/chat', {
-      query: 'What is the best DSLR camera?',
-      activeAnalysis: activeEv,
-      enableWebResearch: false,
-    });
-    assert.equal(unrelatedWithBest.status, 200);
-    assert.ok(!unrelatedWithBest.body.reply.includes('Tata Nexon'));
-    assert.ok(!unrelatedWithBest.body.reply.includes('iPhone 16 Pro'));
-
-    const unrelatedWithMg = await invokeExpress(app, 'POST', '/api/chat', {
-      query: '500 mg paracetamol dosage',
-      activeAnalysis: activeEv,
-      enableWebResearch: false,
-    });
-    assert.equal(unrelatedWithMg.status, 200);
-    assert.ok(!unrelatedWithMg.body.reply.includes('MG Windsor EV'));
-
-    // Explicit question about active comparison SHOULD still use Decision Context AI
-    const activeAsk = await invokeExpress(app, 'POST', '/api/chat', {
-      query: 'Explain the winner in this comparison',
-      activeAnalysis: activeEv,
-      enableWebResearch: false,
-    });
-    assert.equal(activeAsk.status, 200);
-    assert.equal(activeAsk.body.engine, 'Nexora Decision Context AI');
-
-    // 4. Follow-up must NOT merge unrelated new subject containing "price"
-    const newTopicPrice = await invokeExpress(app, 'POST', '/api/chat', {
-      query: 'OnePlus 13 price',
-      history: [{ role: 'user', content: 'MCA vs MBA' }],
-      enableWebResearch: false,
-    });
-    assert.equal(newTopicPrice.status, 200);
-    assert.ok(newTopicPrice.body.reply.includes('OnePlus 13'));
-    assert.ok(!newTopicPrice.body.reply.includes('MBA'));
-
-    // 5. Vehicle sub-category filter: bike query must not return SUVs
-    const bikeBest = await invokeExpress(app, 'POST', '/api/chat', {
-      query: 'Best bike under 4 lakh',
-      enableWebResearch: false,
-    });
-    assert.equal(bikeBest.status, 200);
-    assert.ok(bikeBest.body.reply.includes('Himalayan 450'));
-    assert.ok(!bikeBest.body.reply.includes('Nexon'));
-    assert.ok(!bikeBest.body.reply.includes('Creta'));
-
-    // 6. Query cleaning & Wikipedia pageid ordering preservation
+    // 3. Query cleaning & Wikipedia pageid ordering preservation
     assert.equal(cleanSearchQuery('What is Quantum Computing?'), 'Quantum Computing');
 
     const originalFetch = globalThis.fetch;
@@ -553,62 +497,6 @@ describe('Nexora AI REST API & SQLite Persistence', () => {
       intentCeo
     );
     assert.equal(infoboxFact?.value, 'Sundar Pichai');
-
-    const originalFetch = globalThis.fetch;
-    const calledUrls = [];
-    globalThis.fetch = async (url, init) => {
-      const u = String(url);
-      calledUrls.push(u);
-      if (u.includes('aiplatform.googleapis.com')) {
-        const parsedBody = JSON.parse(init?.body || '{}');
-        assert.deepEqual(parsedBody.tools, [{ google_search: {} }]);
-        return {
-          ok: true,
-          json: async () => ({
-            candidates: [
-              {
-                content: { parts: [{ text: 'Sundar Pichai is the CEO of Google and Alphabet Inc.' }] },
-                groundingMetadata: {
-                  groundingChunks: [{ web: { title: 'Alphabet Leadership', uri: 'https://abc.xyz/leadership' } }],
-                },
-              },
-            ],
-          }),
-        };
-      }
-      return { ok: false };
-    };
-
-    try {
-      const res = await invokeExpress(app, 'POST', '/api/chat', {
-        query: 'who is ceo of google',
-        enableWebResearch: true,
-        llmConfig: { provider: 'gemini', apiKey: 'AQ.test_express_key' },
-      });
-      assert.equal(res.status, 200);
-      assert.ok(res.body.reply.includes('Sundar Pichai'));
-      assert.ok(res.body.engine.includes('Google Gemini'));
-      assert.ok(res.body.sources.some((s) => s.url === 'https://abc.xyz/leadership'));
-      assert.ok(!calledUrls.some((u) => u.includes('wikipedia.org')), 'Search engine must not call Wikipedia');
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-
-    // Also verify without-key search engine never calls Wikipedia
-    const noKeyUrls = [];
-    globalThis.fetch = async (url) => {
-      noKeyUrls.push(String(url));
-      return { ok: false };
-    };
-    try {
-      await invokeExpress(app, 'POST', '/api/chat', {
-        query: 'who is ceo of google',
-        enableWebResearch: true,
-      });
-      assert.ok(!noKeyUrls.some((u) => u.includes('wikipedia.org')), 'Without-key chat search must not call Wikipedia');
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
   });
 
   it('routes AQ. Vertex AI Express keys and AIza AI Studio keys to their matching Gemini endpoints', () => {
@@ -628,59 +516,7 @@ describe('Nexora AI REST API & SQLite Persistence', () => {
     assert.ok(studioReq.url.startsWith('https://generativelanguage.googleapis.com/v1beta/models/'));
   });
 
-  it('synthesizes live answers from StackOverflow answers, OpenAlex & Wikidata when Wikipedia has no direct hit', async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (url) => {
-      const u = String(url);
-      if (u.includes('api.stackexchange.com/2.3/search/advanced')) {
-        return {
-          ok: true,
-          json: async () => ({
-            items: [
-              {
-                title: 'How to fix React state not updating immediately',
-                link: 'https://stackoverflow.com/questions/12345',
-                score: 42,
-                accepted_answer_id: 999,
-              },
-            ],
-          }),
-        };
-      }
-      if (u.includes('api.stackexchange.com/2.3/answers/999')) {
-        return {
-          ok: true,
-          json: async () => ({
-            items: [
-              {
-                body: '<p>React setState updates are asynchronous; use a functional updater or <code>useEffect</code> to observe updated state.</p>',
-              },
-            ],
-          }),
-        };
-      }
-      if (u.includes('api.openalex.org')) {
-        return { ok: true, json: async () => ({ results: [] }) };
-      }
-      if (u.includes('wikidata.org') && u.includes('wbsearchentities')) {
-        return { ok: true, json: async () => ({ search: [] }) };
-      }
-      return { ok: false };
-    };
-
-    try {
-      const res = await invokeExpress(app, 'POST', '/api/chat', {
-        query: 'how to fix react state not updating',
-        enableWebResearch: true,
-      });
-      assert.equal(res.status, 200);
-      assert.ok(res.body.reply.includes('StackOverflow'));
-      assert.ok(res.body.reply.includes('functional updater'));
-      assert.ok(res.body.sources.some((s) => s.url.includes('stackoverflow.com')));
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-
+  it('validates /api/test-llm rejects missing or client-supplied API keys', async () => {
     // /api/test-llm rejects missing key cleanly
     const testMissing = await invokeExpress(app, 'POST', '/api/test-llm', {
       provider: 'gemini',
@@ -688,5 +524,1014 @@ describe('Nexora AI REST API & SQLite Persistence', () => {
     });
     assert.equal(testMissing.status, 400);
     assert.equal(testMissing.body.ok, false);
+
+    // /api/test-llm must ignore client-supplied apiKey when server env var is absent
+    const testClientKey = await invokeExpress(app, 'POST', '/api/test-llm', {
+      provider: 'gemini',
+      apiKey: 'AIzaClientKeyMustBeIgnored',
+    });
+    assert.equal(testClientKey.status, 400);
+    assert.equal(testClientKey.body.ok, false);
+  });
+
+  it('preserves SQLite schema v2 via safe migrations without deleting existing decisions', async () => {
+    // 1. Verify active DB schema version and /api/health configuredProviders structure
+    assert.equal(dbInstance.getSchemaVersion(), 2);
+    const healthRes = await invokeExpress(app, 'GET', '/api/health');
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.body.schemaVersion, 2);
+    assert.equal(typeof healthRes.body.configuredProviders?.gemini, 'boolean');
+    assert.equal(typeof healthRes.body.configuredProviders?.openai, 'boolean');
+    assert.equal(typeof healthRes.body.configuredProviders?.ollama, 'boolean');
+    // Ensure no secret string is leaked in /api/health
+    assert.ok(!JSON.stringify(healthRes.body).includes('AIza'));
+    assert.ok(!JSON.stringify(healthRes.body).includes('sk-'));
+
+    // 2. Verify safe migration on a pre-existing v1 decisions table preserves rows
+    const v1DbPath = path.join(os.tmpdir(), `nexora-v1-mig-${Date.now()}.sqlite`);
+    const { DatabaseSync } = await import('node:sqlite');
+    const raw = new DatabaseSync(v1DbPath);
+    raw.exec(`
+      CREATE TABLE decisions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        domain_label TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        preferences TEXT NOT NULL DEFAULT '',
+        alternatives_json TEXT NOT NULL,
+        recommended_option TEXT NOT NULL,
+        recommended_score REAL NOT NULL,
+        confidence_percent INTEGER NOT NULL,
+        full_result_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO decisions VALUES (
+        'legacy_1', 'Legacy Decision', 'general', 'General', '', '', '["A","B"]',
+        'A', 80.5, 85, '{}', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z'
+      );
+    `);
+    raw.close();
+
+    const migrated = new DecisionDatabase(v1DbPath);
+    assert.equal(migrated.getSchemaVersion(), 2);
+    const legacyList = migrated.listDecisions();
+    assert.equal(legacyList.length, 1);
+    assert.equal(legacyList[0]?.title, 'Legacy Decision');
+    migrated.close();
+    try {
+      fs.unlinkSync(v1DbPath);
+    } catch {}
+  });
+
+  it('detects all reference categories, normalizes weights to 100%, and produces real-world guidance + awards without fabricating prices', async () => {
+    const categories = [
+      { alts: ['iPhone 16', 'Pixel 9'], desc: 'Best 5G smartphone with great camera and battery', expected: 'smartphone' },
+      { alts: ['MacBook Air M3', 'ThinkPad X1 Carbon'], desc: 'Need a portable laptop with good GPU and RAM', expected: 'laptop' },
+      { alts: ['Honda City', 'Hyundai Verna'], desc: 'Comparing sedan cars for family mileage and safety', expected: 'vehicle' },
+      { alts: ['Royal Enfield Himalayan 450', 'Metro Rail Pass'], desc: 'Daily bike vs public transport commute mileage', expected: 'transportation' },
+      { alts: ['MCA', 'MBA'], desc: 'Postgraduate degree fees and placement opportunities', expected: 'education' },
+      { alts: ['Data Scientist Role', 'Product Manager Role'], desc: 'Career growth, salary potential, and work-life balance', expected: 'career' },
+    ];
+
+    for (const tc of categories) {
+      const processed = processInput({ alternatives: tc.alts, description: tc.desc, preferences: '' });
+      const nlp = processNLP(processed);
+      assert.equal(nlp.intent.domain, tc.expected, `Expected category ${tc.expected} for ${tc.alts.join(' vs ')}`);
+      const scored = computeWeightedScoring({ analyzedAlternatives: [], criteria: nlp.criteria });
+      const weightSum = scored.criteria.reduce((s, c) => s + Number(c.weightPercent ?? 0), 0);
+      assert.ok(Math.abs(weightSum - 100) <= 0.3, `Weights must sum to ~100% for ${tc.expected} (got ${weightSum})`);
+      for (const c of nlp.criteria) {
+        assert.ok(c.whyItMatters && c.whyItMatters.length > 5, `Criterion ${c.label} missing whyItMatters`);
+        assert.ok(c.weightReason && c.weightReason.length > 5, `Criterion ${c.label} missing weightReason`);
+      }
+      assert.ok(Array.isArray(nlp.statedAssumptions) && nlp.statedAssumptions.length >= 1);
+    }
+
+    // Check full pipeline produces Step 9/10/11/13 fields and never fabricates price on unknown option
+    const res = await runDecisionPipeline({
+      alternatives: ['Custom Unknown Phone Alpha', 'iPhone 16'],
+      description: 'Compare phone under ₹80,000 for camera and battery',
+      preferences: 'camera, battery',
+      options: { enableWebResearch: false, saveToHistory: false },
+    });
+
+    assert.equal(res.domain, 'smartphone');
+    assert.ok(res.recommendation.awards?.bestOverall);
+    assert.ok(res.recommendation.awards?.bestForUserPriorities);
+    assert.ok(res.recommendation.evidenceSummary);
+
+    const customOpt = res.alternatives.find((a) => a.name === 'Custom Unknown Phone Alpha');
+    assert.ok(
+      customOpt.priceEstimate.startsWith('Unavailable'),
+      `Expected non-fabricated price, got ${customOpt.priceEstimate}`
+    );
+    assert.ok(Array.isArray(customOpt.analysis?.realWorldGuidance) && customOpt.analysis.realWorldGuidance.length >= 2);
+    assert.ok(Array.isArray(customOpt.analysis?.limitations) && customOpt.analysis.limitations.length >= 1);
+    assert.ok(customOpt.analysis?.suitability);
+    assert.ok(customOpt.analysis?.longTermValue);
+    assert.ok(customOpt.analysis?.whenBetterChoice);
+  });
+
+  it('verifies OpenAlex, Crossref, and PubMed academic citations with DOI, authors, year, and outdated flag', async () => {
+    clearWebSearchCache();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.openalex.org')) {
+        return {
+          ok: true,
+          json: async () => ({
+            results: [
+              {
+                title: 'Solid-State Batteries for Electric Vehicles',
+                publication_year: 2024,
+                doi: 'https://doi.org/10.1000/ev.2024',
+                authorships: [{ author: { display_name: 'Jane Doe' } }, { author: { display_name: 'Alan Smith' } }],
+                primary_location: { source: { display_name: 'Journal of Power Sources' } },
+                abstract_inverted_index: { Solid: [0], state: [1], batteries: [2], improve: [3], safety: [4] },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.crossref.org')) {
+        return {
+          ok: true,
+          json: async () => ({
+            message: {
+              items: [
+                {
+                  title: ['Legacy Lithium-Ion Aging Study'],
+                  DOI: '10.1000/old.2015',
+                  published: { 'date-parts': [[2015]] },
+                  author: [{ given: 'Bob', family: 'Lee' }],
+                  'container-title': ['Electrochimica Acta'],
+                  URL: 'https://doi.org/10.1000/old.2015',
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('esearch.fcgi')) {
+        return {
+          ok: true,
+          json: async () => ({ esearchresult: { idlist: ['39123456'] } }),
+        };
+      }
+      if (u.includes('esummary.fcgi')) {
+        return {
+          ok: true,
+          json: async () => ({
+            result: {
+              '39123456': {
+                title: 'Clinical Trial of Vitamin D Supplementation.',
+                pubdate: '2023 May',
+                authors: [{ name: 'Patel R' }],
+                articleids: [{ idtype: 'doi', value: '10.1001/jama.2023.1234' }],
+                source: 'JAMA',
+              },
+            },
+          }),
+        };
+      }
+      return { ok: false };
+    };
+
+    try {
+      const oa = await fetchOpenAlexKnowledge('solid state batteries');
+      assert.equal(oa.length, 1);
+      assert.equal(oa[0].year, 2024);
+      assert.equal(oa[0].doi, '10.1000/ev.2024');
+      assert.equal(oa[0].isOutdated, false);
+      assert.deepEqual(oa[0].authors, ['Jane Doe', 'Alan Smith']);
+
+      const cr = await fetchCrossrefWorks('lithium ion battery aging');
+      assert.equal(cr.length, 1);
+      assert.equal(cr[0].year, 2015);
+      assert.equal(cr[0].doi, '10.1000/old.2015');
+      assert.equal(cr[0].isOutdated, true);
+
+      const pm = await fetchPubMedArticles('vitamin d clinical trial');
+      assert.equal(pm.length, 1);
+      assert.equal(pm[0].pmid, '39123456');
+      assert.equal(pm[0].year, 2023);
+      assert.equal(pm[0].doi, '10.1001/jama.2023.1234');
+
+      const citations = buildVerifiedCitations({ openAlex: oa, crossref: cr, pubmed: pm });
+      assert.equal(citations.length, 3);
+      assert.ok(citations.every((c) => c.title && c.url && c.supportsClaim));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('generates query- and comparison-specific metrics, tailored /api/clarify questions, and Personalize reweighting', async () => {
+    // 1. Sub-domain metrics: PostgreSQL vs MongoDB -> database-specific criteria
+    const dbInput = processInput({
+      alternatives: ['PostgreSQL', 'MongoDB'],
+      description: 'Backend database for high-write IoT telemetry and analytics under $100',
+      preferences: 'ACID consistency, horizontal scaling',
+    });
+    const dbNlp = processNLP(dbInput);
+    assert.equal(dbNlp.intent.domain, 'cloud');
+    assert.equal(dbNlp.intent.subDomain, 'database');
+    assert.ok(dbNlp.criteria.some((c) => c.key === 'acid' && c.label.includes('ACID')));
+    assert.ok(dbNlp.criteria.some((c) => c.key === 'scaling' && c.label.includes('Scaling')));
+    assert.ok(dbNlp.criteria.some((c) => c.whyItMatters.includes('IoT telemetry')));
+
+    // 2. Topic profile & dynamic general criteria (never generic boilerplate)
+    const coffeeInput = processInput({
+      alternatives: ['Nespresso Vertuo', 'Bodum French Press'],
+      description: 'Morning coffee for easy weekday cleanup under ₹15,000',
+      preferences: 'avoid expensive pods',
+    });
+    const coffeeNlp = processNLP(coffeeInput);
+    assert.equal(coffeeNlp.intent.subDomain, 'coffee_brewing');
+    assert.ok(coffeeNlp.criteria.some((c) => c.label.includes('Crema') || c.label.includes('Cleanup')));
+
+    const nicheInput = processInput({
+      alternatives: ['Nikon Z6 III', 'Canon EOS R6 II'],
+      description: 'Mirrorless body for wildlife tracking with dual card slots',
+      preferences: 'avoid overheating issues',
+    });
+    const nicheNlp = processNLP(nicheInput);
+    assert.equal(nicheNlp.intent.domain, 'general');
+    assert.ok(
+      nicheNlp.criteria.some((c) => c.label.includes('Wildlife Tracking') || c.label.includes('Constraint Fit')),
+      `Expected query-derived criteria labels, got: ${nicheNlp.criteria.map((c) => c.label).join(', ')}`
+    );
+
+    // 3. /api/clarify skips already-stated budget/gaming and names compared options
+    const phoneClarify = await invokeExpress(app, 'POST', '/api/clarify', {
+      alternatives: ['iPhone 16', 'OnePlus 13'],
+      description: '5G phone under ₹80,000 for BGMI gaming',
+      preferences: 'fast charging',
+      useLlmRefine: false,
+    });
+    assert.equal(phoneClarify.status, 200);
+    assert.ok(phoneClarify.body.detectedContext.some((d) => d.includes('80,000')));
+    assert.ok(phoneClarify.body.questions.every((q) => q.id !== 'budget_band'), 'Must skip already-provided budget question');
+    assert.ok(
+      phoneClarify.body.questions.some((q) => q.question.includes('iPhone 16') && q.question.includes('OnePlus 13')),
+      'Questions must name the compared options'
+    );
+    assert.ok(phoneClarify.body.questions.every((q) => Array.isArray(q.affectsCriteria) && q.affectsCriteria.length >= 1));
+
+    // 4. End-to-end Personalize answer boosts affected metric weight cleanly without compounding
+    const dbAnalysis = await runDecisionPipeline({
+      alternatives: ['PostgreSQL', 'MongoDB'],
+      description: 'Database for flexible JSON catalog',
+      options: { enableWebResearch: false, saveToHistory: false },
+    });
+    assert.ok(dbAnalysis.followUpQuestions.some((q) => q.question.includes('PostgreSQL') && q.question.includes('MongoDB')));
+    const baseAcid = dbAnalysis.baseCriteria.find((c) => c.key === 'acid')?.weight;
+    const baseSchema = dbAnalysis.baseCriteria.find((c) => c.key === 'schema')?.weight;
+
+    const repersonalizedAcid = reweightAnalysis(dbAnalysis, {}, {
+      consistency_vs_flexibility: 'Strict ACID transactions, foreign keys & complex SQL joins',
+    });
+    const nextAcid = repersonalizedAcid.criteria.find((c) => c.key === 'acid')?.weight;
+    assert.ok(nextAcid > baseAcid, `Expected ACID weight (${nextAcid}) > base (${baseAcid})`);
+
+    const repersonalizedSchema = reweightAnalysis(repersonalizedAcid, {}, {
+      consistency_vs_flexibility: 'Flexible JSON / nested documents & rapid schema evolution',
+    });
+    assert.equal(
+      repersonalizedSchema.criteria.find((c) => c.key === 'acid')?.weight,
+      baseAcid,
+      'Re-personalizing must reset prior answer boost cleanly without compounding'
+    );
+    assert.ok(
+      repersonalizedSchema.criteria.find((c) => c.key === 'schema')?.weight > baseSchema,
+      'Expected Schema weight to increase when switching Personalize answer'
+    );
+  });
+
+  it('Query-Adaptive Engine generates benchmark query criteria, filters noise, enforces hard constraints, and handles N/A + unknown scores cleanly', async () => {
+    // Benchmark A: High-write IoT telemetry database
+    const iotRes = await runDecisionPipeline({
+      alternatives: ['PostgreSQL', 'MongoDB'],
+      description: 'PostgreSQL vs MongoDB for high-write IoT telemetry',
+      options: { enableWebResearch: false, saveToHistory: false },
+    });
+    const iotKeys = iotRes.criteria.map((c) => c.key);
+    assert.ok(iotKeys.includes('write_throughput'));
+    assert.ok(iotKeys.includes('time_series_handling'));
+    assert.ok(iotKeys.includes('storage_efficiency'));
+    assert.ok(!iotKeys.includes('ui_appearance'), 'Irrelevant Admin GUI Appearance must be excluded');
+    assert.ok(!iotKeys.includes('general_popularity'), 'Irrelevant General Popularity must be excluded');
+    assert.ok(iotRes.criteriaAudit.excluded.some((e) => e.key === 'ui_appearance'));
+    assert.ok(iotRes.intentAnalysis.explicitInformation.intendedUseCase);
+
+    // Benchmark B: MCA vs MBA after BSc Computer Science
+    const degreeRes = await runDecisionPipeline({
+      alternatives: ['MCA', 'MBA'],
+      description: 'MCA vs MBA after BSc Computer Science',
+      options: { enableWebResearch: false, saveToHistory: false },
+    });
+    const degKeys = degreeRes.criteria.map((c) => c.key);
+    assert.ok(degKeys.includes('eligibility'));
+    assert.ok(degKeys.includes('curriculum'));
+    assert.ok(degKeys.includes('entrance_exams'));
+    assert.ok(degKeys.includes('placements'));
+    assert.ok(degKeys.includes('financial'));
+
+    // Benchmark C: Photography-focused smartphone comparison
+    const photoRes = await runDecisionPipeline({
+      alternatives: ['iPhone 16 Pro', 'Google Pixel 9 Pro'],
+      description: 'Best smartphone for photography, portrait and low-light',
+      options: { enableWebResearch: false, saveToHistory: false },
+    });
+    const photoKeys = photoRes.criteria.map((c) => c.key);
+    assert.ok(photoKeys.includes('low_light'));
+    assert.ok(photoKeys.includes('stabilization'));
+    assert.ok(photoKeys.includes('portrait_zoom'));
+    assert.ok(!photoKeys.includes('gaming_fps'), 'Unrequested Heavy 3D Gaming FPS must be excluded for photography query');
+
+    // Criteria Validator: semantic duplicates, vague labels, global NOT_APPLICABLE
+    const val = validateCriteria({
+      criteria: [
+        { key: 'misc', label: 'Misc' },
+        { key: 'fees_1', label: 'Course Tuition Fees' },
+        { key: 'fees_2', label: 'Course Tuition Fees Cost' },
+        { key: 'ev_charge', label: 'EV Charging Network' },
+        { key: 'safety', label: 'Crash Safety Rating' },
+      ],
+      applicabilityMatrix: {
+        CarA: { ev_charge: { state: APPLICABILITY_STATE.NOT_APPLICABLE }, safety: { state: APPLICABILITY_STATE.APPLICABLE } },
+        CarB: { ev_charge: { state: APPLICABILITY_STATE.NOT_APPLICABLE }, safety: { state: APPLICABILITY_STATE.APPLICABLE } },
+      },
+    });
+    assert.deepEqual(
+      val.validCriteria.map((c) => c.key),
+      ['fees_1', 'safety']
+    );
+    assert.equal(val.rejectedCriteria.length, 3);
+
+    // Scoring Engine: N/A excluded (not zeroed), unknown not zeroed, hard constraint violation demotes violator,
+    // and Preference Score / Evidence Coverage / Evidence Confidence remain distinct
+    const scoreCheck = computeWeightedScoring({
+      analyzedAlternatives: [
+        {
+          name: 'CompliantPhone',
+          evidenceStatus: 'verified_kb',
+          specs: { Camera: '50MP', Battery: '5000mAh' },
+          scores: { quality: 80, ev_port: null },
+        },
+        {
+          name: 'ViolatingPhone',
+          evidenceStatus: 'estimated_heuristic',
+          specs: {},
+          scores: { quality: 95, ev_port: 99 },
+        },
+      ],
+      criteria: [
+        { key: 'quality', label: 'Quality', weight: 5 },
+        { key: 'ev_port', label: 'EV Charge Port', weight: 5 },
+      ],
+      applicabilityMatrix: {
+        CompliantPhone: {
+          quality: { state: APPLICABILITY_STATE.APPLICABLE },
+          ev_port: { state: APPLICABILITY_STATE.NOT_APPLICABLE, reason: 'Phone metric N/A' },
+        },
+        ViolatingPhone: {
+          quality: { state: APPLICABILITY_STATE.UNKNOWN },
+          ev_port: { state: APPLICABILITY_STATE.APPLICABLE },
+        },
+      },
+      constraintResultsByAlt: {
+        CompliantPhone: { status: 'satisfied', hasViolation: false, violations: [] },
+        ViolatingPhone: {
+          status: 'violated',
+          hasViolation: true,
+          violations: [{ constraintId: 'hard_max_budget', label: 'Max budget ₹50,000', reason: 'Exceeds cap' }],
+        },
+      },
+    });
+    const compliant = scoreCheck.rankedAlternatives.find((a) => a.name === 'CompliantPhone');
+    const violator = scoreCheck.rankedAlternatives.find((a) => a.name === 'ViolatingPhone');
+    assert.equal(compliant.rank, 1, 'Compliant alternative must outrank hard-constraint violator');
+    assert.equal(compliant.weightedScore, 80, 'N/A criterion must be excluded from denominator, never treated as 0');
+    assert.equal(compliant.breakdown.ev_port.rawScore, null);
+    assert.equal(violator.hasHardConstraintViolation, true);
+    assert.ok(compliant.evidenceConfidencePercent > violator.evidenceConfidencePercent);
+    assert.equal(typeof compliant.preferenceScore, 'number');
+    assert.equal(typeof compliant.evidenceCoveragePercent, 'number');
+
+    // Intent explicit vs unknown separation + /api/clarify Criteria Review payload
+    const intentOnly = analyzeIntent({
+      inputStage: processInput({ alternatives: ['Opt1', 'Opt2'], description: 'Simple option choice' }),
+    });
+    assert.equal(intentOnly.explicitInformation.budget, null);
+    assert.ok(intentOnly.unknownInformation.some((u) => u.key === 'budget'));
+
+    const clarifyReviewRes = await invokeExpress(app, 'POST', '/api/clarify', {
+      alternatives: ['PostgreSQL', 'MongoDB'],
+      description: 'PostgreSQL vs MongoDB for high-write IoT telemetry under $150',
+      useLlmRefine: false,
+    });
+    assert.equal(clarifyReviewRes.status, 200);
+    assert.ok(clarifyReviewRes.body.criteriaPreview?.selected?.length >= 4);
+    assert.ok(clarifyReviewRes.body.criteriaPreview?.excluded?.some((e) => e.key === 'ui_appearance'));
+    assert.ok(clarifyReviewRes.body.constraintSummary?.hardConstraints?.length >= 1);
+    assert.equal(clarifyReviewRes.body.skipSuggested, true);
+  });
+
+  it('executes all 4 AI Worker models (Auto Hybrid, Google Gemini, ChatGPT OpenAI, Autonomous Worker) accurately', async () => {
+    const prevGem = process.env.GEMINI_API_KEY;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const originalFetch = globalThis.fetch;
+
+    const mockPayload = (namePrefix) =>
+      JSON.stringify({
+        alternatives: [
+          {
+            name: 'PostgreSQL',
+            category: 'Relational DB',
+            summary: `${namePrefix} summary for PostgreSQL in high-write IoT workloads.`,
+            priceEstimate: '$120/mo managed',
+            userRating: 4.7,
+            specs: { Engine: 'MVCC + WAL', Extension: 'TimescaleDB' },
+            scores: { throughput: 88, timeseries: 90, replication: 86, efficiency: 84, ops: 80, query: 92 },
+            pros: ['Strong ACID guarantees', 'TimescaleDB hypertables'],
+            cons: ['Vertical write scaling tuning needed'],
+            risks: ['Vacuum overhead under heavy churn'],
+            benefits: ['Complex SQL analytics support'],
+            missingInformation: [],
+            bestFor: 'Relational + time-series workloads',
+          },
+          {
+            name: 'MongoDB',
+            category: 'Document DB',
+            summary: `${namePrefix} summary for MongoDB in telemetry workloads.`,
+            priceEstimate: '$140/mo Atlas',
+            userRating: 4.5,
+            specs: { Engine: 'WiredTiger', Sharding: 'Native' },
+            scores: { throughput: 89, timeseries: 84, replication: 90, efficiency: 82, ops: 86, query: 80 },
+            pros: ['Horizontal sharding built in', 'Flexible telemetry docs'],
+            cons: ['Higher memory & storage footprint'],
+            risks: ['Cross-shard transactions cost latency'],
+            benefits: ['Fast JSON ingestion'],
+            missingInformation: [],
+            bestFor: 'Flexible JSON document ingestion',
+          },
+        ],
+      });
+
+    try {
+      process.env.GEMINI_API_KEY = 'AIzaMockGeminiKeyForWorkerTest';
+      process.env.OPENAI_API_KEY = 'sk-mock-openai-key-for-worker-test';
+
+      const called = [];
+      let failGemini = false;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        called.push({ url: u, body: init?.body ? JSON.parse(init.body) : null });
+
+        if (u.includes('generativelanguage.googleapis.com')) {
+          if (failGemini) {
+            return { ok: false, status: 429, json: async () => ({ error: { message: 'Quota exceeded' } }) };
+          }
+          const reqBody = JSON.parse(init.body);
+          const promptText = reqBody?.contents?.[0]?.parts?.[0]?.text || '';
+          if (promptText.includes('Single word OK') || promptText.includes('Reply with the single word OK')) {
+            return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }) };
+          }
+          if (promptText.includes('Personalize questions')) {
+            return {
+              ok: true,
+              json: async () => ({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: '```json\n{"questions":[{"id":"gem_q1","question":"For PostgreSQL vs MongoDB IoT writes, what retention matters?","affectsCriteria":["timeseries"],"options":["90-day raw","1-year rollup"]}]}\n```',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+            };
+          }
+          // Return fenced JSON from Gemini to verify safeParseJsonObject
+          return {
+            ok: true,
+            json: async () => ({
+              candidates: [{ content: { parts: [{ text: '```json\n' + mockPayload('Gemini') + '\n```' }] } }],
+            }),
+          };
+        }
+
+        if (u.includes('api.openai.com/v1/chat/completions')) {
+          const reqBody = JSON.parse(init.body);
+          const msg = reqBody?.messages?.[0]?.content || '';
+          if (msg === 'Say OK') {
+            return { ok: true, json: async () => ({ choices: [{ message: { content: 'OK' } }] }) };
+          }
+          if (msg.includes('Personalize questions')) {
+            return {
+              ok: true,
+              json: async () => ({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        questions: [
+                          {
+                            id: 'oai_q1',
+                            question: 'In ChatGPT-tailored PostgreSQL vs MongoDB IoT review, shard count?',
+                            affectsCriteria: ['throughput'],
+                            options: ['Single cluster', 'Multi-shard'],
+                          },
+                          {
+                            id: 'oai_q2',
+                            question: 'Do you require multi-document ACID?',
+                            affectsCriteria: ['query'],
+                            options: ['Yes strict ACID', 'Eventual ok'],
+                          },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({ choices: [{ message: { content: mockPayload(`ChatGPT(${reqBody.model})`) } }] }),
+          };
+        }
+
+        return { ok: false };
+      };
+
+      // 1. /api/test-llm verifies all 4 options cleanly
+      for (const provider of ['auto', 'gemini', 'openai', 'autonomous']) {
+        const testRes = await invokeExpress(app, 'POST', '/api/test-llm', {
+          provider,
+          model: provider === 'openai' ? 'gpt-4o' : undefined,
+        });
+        assert.equal(testRes.status, 200, `${provider} test-llm must pass`);
+        assert.equal(testRes.body.ok, true);
+      }
+
+      // 2. Model #2: Google Gemini explicit execution (handles fenced JSON + priceNumeric extraction)
+      const gemRun = await runDecisionPipeline({
+        alternatives: ['PostgreSQL', 'MongoDB'],
+        description: 'High-write IoT telemetry database',
+        options: { preferredProvider: 'gemini', enableWebResearch: false },
+      });
+      assert.equal(gemRun.researchMode, 'llm_gemini');
+      const gemPg = gemRun.alternatives.find((a) => a.name === 'PostgreSQL');
+      assert.ok(gemPg?.summary.includes('Gemini'));
+      assert.equal(gemPg?.priceNumeric, 120);
+
+      // 3. Model #3: ChatGPT (OpenAI) explicit execution + custom model override + /api/clarify routing
+      const oaiRun = await runDecisionPipeline({
+        alternatives: ['PostgreSQL', 'MongoDB'],
+        description: 'High-write IoT telemetry database',
+        options: { preferredProvider: 'openai', model: 'gpt-4o', enableWebResearch: false },
+      });
+      assert.equal(oaiRun.researchMode, 'llm_openai');
+      assert.ok(oaiRun.alternatives[0].summary.includes('ChatGPT(gpt-4o)'));
+      assert.ok(oaiRun.alternatives[0].dataSource.includes('ChatGPT'));
+
+      const oaiClarify = await invokeExpress(app, 'POST', '/api/clarify', {
+        alternatives: ['Notion', 'Obsidian'],
+        description: 'Organizing research notes and personal wiki offline',
+        preferredProvider: 'openai',
+        model: 'gpt-4o',
+        useLlmRefine: true,
+      });
+      assert.equal(oaiClarify.status, 200);
+      assert.equal(oaiClarify.body.isLlmTailored, true);
+      assert.ok(oaiClarify.body.questions[0].question.includes('ChatGPT-tailored'));
+
+      // 4. Model #1: Auto Hybrid seamless failover from Gemini (429) -> ChatGPT (OpenAI)
+      failGemini = true;
+      const autoFailoverRun = await runDecisionPipeline({
+        alternatives: ['PostgreSQL', 'MongoDB'],
+        description: 'High-write IoT telemetry database',
+        options: { preferredProvider: 'auto', enableWebResearch: false },
+      });
+      assert.equal(autoFailoverRun.researchMode, 'llm_openai');
+
+      // 5. Model #4: Autonomous Worker skips all external LLM calls cleanly
+      const callsBeforeAuto = called.length;
+      const autonomousRun = await runDecisionPipeline({
+        alternatives: ['PostgreSQL', 'MongoDB'],
+        description: 'High-write IoT telemetry database',
+        options: { preferredProvider: 'autonomous', enableWebResearch: false },
+      });
+      assert.equal(autonomousRun.researchMode, 'autonomous_ai_worker');
+      assert.equal(called.length, callsBeforeAuto, 'Autonomous mode must not invoke Gemini/OpenAI');
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevGem === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGem;
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+    }
+  });
+
+  it('Gemini Chatbot integrates multi-turn Gemini + Search Grounding, Evidence Fallback, Sessions & SSE Streaming', async () => {
+    // 1. buildGeminiRequest multi-turn + systemInstruction formatting for Vertex Express & AI Studio
+    const multiTurnReq = buildGeminiRequest({
+      apiKey: 'AQ.vertex_express_multi_turn',
+      model: 'gemini-2.5-flash',
+      systemInstruction: 'Be accurate and cite sources.',
+      messages: [
+        { role: 'user', content: 'Compare PostgreSQL vs MongoDB' },
+        { role: 'assistant', content: 'PostgreSQL is relational; MongoDB is document-oriented.' },
+        { role: 'user', content: 'Which handles time-series better?' },
+      ],
+      useGoogleSearch: true,
+    });
+    assert.equal(multiTurnReq.body.contents.length, 3);
+    assert.equal(multiTurnReq.body.contents[0].role, 'user');
+    assert.equal(multiTurnReq.body.contents[1].role, 'model');
+    assert.ok(multiTurnReq.body.contents[0].parts[0].text.includes('Be accurate and cite sources.'));
+    assert.deepEqual(multiTurnReq.body.tools, [{ google_search: {} }]);
+
+    // 2. Live Gemini chat + Google Search Grounding + multi-turn persistence
+    const prevGem = process.env.GEMINI_API_KEY;
+    const originalFetch = globalThis.fetch;
+    try {
+      process.env.GEMINI_API_KEY = 'AIzaMockGeminiChatTestKey';
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.includes('generativelanguage.googleapis.com')) {
+          const parsedBody = JSON.parse(init.body);
+          assert.deepEqual(parsedBody.tools, [{ google_search: {} }]);
+          assert.equal(parsedBody.contents[parsedBody.contents.length - 1].role, 'user');
+          return {
+            ok: true,
+            json: async () => ({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: '### PostgreSQL vs MongoDB\nFor high-write IoT telemetry, **PostgreSQL + TimescaleDB** excels at structured time-bucket queries while **MongoDB Time Series** simplifies flexible JSON events.',
+                      },
+                    ],
+                  },
+                  groundingMetadata: {
+                    groundingChunks: [
+                      { web: { title: 'TimescaleDB Architecture', uri: 'https://docs.timescale.com/' } },
+                    ],
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false };
+      };
+
+      const gemSession = 'gemini-live-session-1';
+      const liveChatRes = await invokeExpress(app, 'POST', '/api/chat', {
+        query: 'Compare PostgreSQL vs MongoDB for high-write IoT telemetry',
+        history: [],
+        enableWebResearch: true,
+        model: 'gemini-2.5-flash',
+        sessionId: gemSession,
+        saveToHistory: true,
+      });
+      assert.equal(liveChatRes.status, 200);
+      assert.equal(liveChatRes.body.geminiConnected, true);
+      assert.ok(liveChatRes.body.engine.includes('Google Gemini'));
+      assert.ok(liveChatRes.body.reply.includes('TimescaleDB'));
+      assert.ok(liveChatRes.body.sources.some((s) => s.url === 'https://docs.timescale.com/'));
+      assert.equal(liveChatRes.body.suggestedCompareOptions, undefined, 'Chatbot must stay independent of Comparison tool');
+
+      // Verify session auto-titled & persisted in SQLite
+      const sessionsRes = await invokeExpress(app, 'GET', '/api/chat-sessions');
+      assert.equal(sessionsRes.status, 200);
+      const found = sessionsRes.body.sessions.find((s) => s.id === gemSession);
+      assert.ok(found, 'Gemini session must be listed in SQLite');
+      assert.ok(found.title.includes('PostgreSQL vs MongoDB'));
+
+      const delRes = await invokeExpress(app, 'DELETE', `/api/chat-sessions/${gemSession}`);
+      assert.equal(delRes.status, 200);
+      assert.equal(delRes.body.deleted, true);
+
+      // 3. Standalone Chatbot ignores activeAnalysis (no comparison hijacking) + SSE Stream
+      delete process.env.GEMINI_API_KEY;
+      const calcRes = await invokeExpress(app, 'POST', '/api/chat', {
+        query: 'What is 15% of 80000?',
+        activeAnalysis: { alternatives: [{ name: 'FakeOptionA' }, { name: 'FakeOptionB' }] },
+        enableWebResearch: false,
+        saveToHistory: false,
+      });
+      assert.equal(calcRes.status, 200);
+      assert.ok(calcRes.body.reply.includes('12,000'));
+      assert.ok(!calcRes.body.reply.includes('FakeOptionA'));
+
+      const sseRes = await invokeExpress(app, 'POST', '/api/chat/stream', {
+        query: 'Calculate EMI for 10 lakh at 9% for 5 years',
+        sessionId: 'gemini-sse-standalone-1',
+        enableWebResearch: false,
+        saveToHistory: true,
+      });
+      assert.equal(sseRes.status, 200);
+      assert.equal(typeof sseRes.body, 'string');
+      const events = sseRes.body
+        .replace(/\r\n/g, '\n')
+        .split('\n\n')
+        .filter(Boolean)
+        .map((block) => {
+          const lines = block.split('\n');
+          const ev = lines.find((l) => l.startsWith('event:'))?.slice(6).trim();
+          const data = lines.find((l) => l.startsWith('data:'))?.slice(5).trim();
+          return { event: ev, data: data ? JSON.parse(data) : null };
+        });
+      assert.ok(events.some((e) => e.event === 'status'));
+      assert.ok(events.some((e) => e.event === 'token' && e.data?.delta));
+      const doneEv = events.find((e) => e.event === 'done');
+      assert.ok(doneEv?.data?.reply.includes('20,758'));
+      assert.equal(doneEv?.data?.limitations?.length, 0);
+
+      // 4. Wikipedia/Web standalone evidence lookup without noisy source-limitation wall
+      clearWebSearchCache();
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('list=search')) {
+          return {
+            ok: true,
+            json: async () => ({ query: { search: [{ title: 'Docker (software)', snippet: 'OS-level virtualization' }] } }),
+          };
+        }
+        if (u.includes('prop=extracts')) {
+          return {
+            ok: true,
+            json: async () => ({
+              query: {
+                pages: {
+                  '1': {
+                    pageid: 1,
+                    title: 'Docker (software)',
+                    extract: 'Docker is a set of platform as a service products that use OS-level virtualization to deliver software in packages called containers.',
+                    fullurl: 'https://en.wikipedia.org/wiki/Docker_(software)',
+                  },
+                },
+              },
+            }),
+          };
+        }
+        return { ok: false };
+      };
+      const wikiChatRes = await invokeExpress(app, 'POST', '/api/chat', {
+        query: 'What is Docker?',
+        enableWebResearch: true,
+        saveToHistory: false,
+      });
+      assert.equal(wikiChatRes.status, 200);
+      assert.ok(wikiChatRes.body.reply.includes('containers'));
+      assert.ok(wikiChatRes.body.sources.some((s) => s.url.includes('wikipedia.org')));
+      assert.equal(wikiChatRes.body.limitations.length, 0);
+
+      // 5. Financial EMI calculator, Unit conversion & Everyday Conversation across fields
+      const emiRes = await invokeExpress(app, 'POST', '/api/chat', {
+        query: 'Calculate EMI for 10 lakh at 9% for 5 years',
+        enableWebResearch: false,
+        saveToHistory: false,
+      });
+      assert.equal(emiRes.status, 200);
+      assert.ok(emiRes.body.reply.includes('20,758'));
+
+      const convRes = await invokeExpress(app, 'POST', '/api/chat', {
+        query: '100 km in miles',
+        enableWebResearch: false,
+        saveToHistory: false,
+      });
+      assert.equal(convRes.status, 200);
+      assert.ok(convRes.body.reply.includes('62.137'));
+
+      const thxRes = await invokeExpress(app, 'POST', '/api/chat', {
+        query: 'thank you',
+        enableWebResearch: false,
+        saveToHistory: false,
+      });
+      assert.equal(thxRes.status, 200);
+      assert.ok(thxRes.body.reply.toLowerCase().includes('welcome'));
+      assert.equal(thxRes.body.limitations.length, 0);
+
+      // 6. All-field Gemini live routing (coding prompt receives coding follow-up chips)
+      process.env.GEMINI_API_KEY = 'AIzaMockAllFieldGeminiTest';
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('generativelanguage.googleapis.com')) {
+          return {
+            ok: true,
+            json: async () => ({
+              candidates: [
+                {
+                  content: {
+                    parts: [{ text: '```js\nconst retry = async (fn) => fn();\n```' }],
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false };
+      };
+      const codeChatRes = await invokeExpress(app, 'POST', '/api/chat', {
+        query: 'Write an async retry function in JavaScript',
+        enableWebResearch: false,
+        saveToHistory: false,
+      });
+      assert.equal(codeChatRes.status, 200);
+      assert.equal(codeChatRes.body.geminiConnected, true);
+      assert.ok(codeChatRes.body.followUpPrompts.some((f) => /edge cases|complexity/i.test(f)));
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevGem === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGem;
+    }
+  });
+
+  it('Comparison Accuracy & Learning Engine: extracts rich specs, learns domain priorities & suggests suitable comparisons', async () => {
+    // 1. Expanded spec extraction accuracy (USD price, safety stars, OS update years)
+    const richExtract = extractStructuredFactsFromText(
+      'Custom Sedan priced at $28,500 features a 5-star Euro NCAP safety rating and 7 years of OS updates.',
+      'vehicle'
+    );
+    assert.equal(richExtract.detectedPriceNumeric, 28500);
+    assert.equal(richExtract.specs['Safety Rating'], '5-star Euro NCAP');
+    assert.equal(richExtract.specs['Software Updates'], '7 years of OS updates');
+
+    // 2. Save & star a smartphone comparison prioritizing battery & camera under ₹80,000
+    const firstCompare = await invokeExpress(app, 'POST', '/api/analyze', {
+      alternatives: ['OnePlus 13', 'iPhone 16 Pro'],
+      description: 'Daily smartphone upgrade under ₹80,000',
+      preferences: 'battery life and camera',
+      options: { enableWebResearch: false },
+      saveToHistory: true,
+    });
+    assert.equal(firstCompare.status, 200);
+    assert.ok(firstCompare.body.id);
+
+    // Reweight & bookmark it to reinforce learned preference
+    await invokeExpress(app, 'POST', '/api/reweight', {
+      id: firstCompare.body.id,
+      weights: { battery: 10, camera: 9, performance: 4, display: 4, value: 6, software_updates: 4 },
+      persist: true,
+    });
+    await invokeExpress(app, 'PATCH', `/api/history/${firstCompare.body.id}`, {
+      starred: true,
+      userNotes: 'Prefer strong battery + camera under 80k',
+    });
+
+    // 3. GET /api/learning-insights learns preferences & suggests missing suitable rivals + next comparisons
+    const insightsRes = await invokeExpress(
+      app,
+      'GET',
+      '/api/learning-insights?domain=smartphone&alternatives=OnePlus%2013,iPhone%2016%20Pro'
+    );
+    assert.equal(insightsRes.status, 200);
+    assert.ok(insightsRes.body.learnedProfile.domainCount >= 1);
+    const learnedKeys = insightsRes.body.learnedProfile.learnedCriteriaPriors.map((p) => p.key);
+    assert.ok(learnedKeys.includes('battery') || learnedKeys.includes('camera'));
+    assert.ok(Array.isArray(insightsRes.body.suitableComparisons) && insightsRes.body.suitableComparisons.length >= 1);
+
+    // 4. Subsequent generic smartphone comparison inherits learned priorities cleanly & includes learnedInsights
+    const nextCompare = await invokeExpress(app, 'POST', '/api/analyze', {
+      alternatives: ['Google Pixel 9 Pro', 'Samsung Galaxy S25 Ultra'],
+      description: 'Comparing flagship phones',
+      preferences: '',
+      options: { enableWebResearch: false },
+      saveToHistory: true,
+    });
+    assert.equal(nextCompare.status, 200);
+    assert.ok(nextCompare.body.learnedInsights?.historyCountInDomain >= 1);
+    assert.ok(nextCompare.body.learnedInsights?.suitableNextComparisons?.length >= 1);
+  });
+
+  it('Universal Non-Electronics Comparison Engine: accurately classifies & compares non-electronics topics without false collisions', async () => {
+    // 1. Non-electronics topic classification & topic-specific criteria
+    const housingPreview = processNLP(
+      processInput({
+        alternatives: ['Renting a 2BHK Apartment', 'Buying an Independent Villa'],
+        description: 'Family housing decision in Chennai with good commute under ₹35,000 monthly',
+        preferences: 'commute, safety, long-term flexibility',
+      })
+    );
+    assert.equal(housingPreview.intent.subDomain, 'real_estate');
+    assert.equal(housingPreview.intent.domainLabel, 'Real Estate, Cities & Housing');
+    assert.ok(housingPreview.criteria.some((c) => /cost|emi|rental/i.test(c.label)));
+    assert.ok(housingPreview.criteria.some((c) => /commute|location/i.test(c.label)));
+
+    const appliancePreview = processNLP(
+      processInput({
+        alternatives: ['Philips Digital Air Fryer', 'LG Convection Microwave'],
+        description: 'Daily kitchen appliance for quick family meals and low power bills',
+      })
+    );
+    assert.equal(appliancePreview.intent.subDomain, 'home_appliances');
+    assert.equal(appliancePreview.intent.domainLabel, 'Home & Kitchen Appliances');
+
+    const agriPreview = processNLP(
+      processInput({
+        alternatives: ['Organic Farming', 'Hydroponics'],
+        description: 'Commercial crop farming comparing soil health, water usage, and harvest yield',
+      })
+    );
+    assert.equal(agriPreview.intent.subDomain, 'agriculture');
+
+    const bizPreview = processNLP(
+      processInput({
+        alternatives: ['Google Ads', 'Instagram Ads'],
+        description: 'Small business marketing channel to get more customer leads and ROI',
+      })
+    );
+    assert.equal(bizPreview.intent.subDomain, 'business_marketing');
+
+    const foodPreview = processNLP(
+      processInput({
+        alternatives: ['Brown Rice', 'Foxtail Millets'],
+        description: 'Healthy daily diet staple for fiber, protein nutrition, and better digestion',
+      })
+    );
+    assert.equal(foodPreview.intent.subDomain, 'food_diet');
+
+    // 2. Regression guard: former keyword collisions must NEVER hijack non-electronics queries
+    const windowPreview = processNLP(
+      processInput({
+        alternatives: ['Double-Glazed Windows', 'UPVC Sliding Windows'],
+        description: 'Bedroom soundproofing and heat insulation for home renovation',
+      })
+    );
+    assert.notEqual(windowPreview.intent.domain, 'laptop');
+    assert.notEqual(windowPreview.intent.domain, 'smartphone');
+
+    const philosophyPreview = processNLP(
+      processInput({
+        alternatives: ['Nothing', 'Everything'],
+        description: 'Comparing minimalist living vs having everything at hand',
+      })
+    );
+    assert.notEqual(philosophyPreview.intent.domain, 'smartphone');
+
+    const teaPreview = processNLP(
+      processInput({
+        alternatives: ['Tata Tea Gold', 'Taj Mahal Tea'],
+        description: 'Daily morning tea flavor, aroma, and cost per pack',
+      })
+    );
+    assert.notEqual(teaPreview.intent.domain, 'vehicle');
+    assert.equal(teaPreview.intent.subDomain, 'food_diet');
+
+    const medicinePreview = processNLP(
+      processInput({
+        alternatives: ['Paracetamol 500 mg', 'Ibuprofen 400 mg'],
+        description: 'Doctor guidance on fever and headache relief tablet dosing',
+      })
+    );
+    assert.notEqual(medicinePreview.intent.domain, 'vehicle');
+    assert.notEqual(medicinePreview.intent.domain, 'smartphone');
+
+    // 3. Full end-to-end /api/analyze for a non-electronics housing decision
+    const fullHousing = await invokeExpress(app, 'POST', '/api/analyze', {
+      alternatives: ['Renting a 2BHK Apartment', 'Buying an Independent Villa'],
+      description: 'Relocating to Chennai for family living and daily office commute under ₹35,000 per month',
+      preferences: 'monthly budget, commute convenience, flexibility to move',
+      options: { enableWebResearch: false },
+      saveToHistory: false,
+    });
+    assert.equal(fullHousing.status, 200);
+    assert.equal(fullHousing.body.domainLabel, 'Real Estate, Cities & Housing');
+    const totalWeight = fullHousing.body.criteria.reduce((acc, c) => acc + c.weightPercent, 0);
+    assert.ok(Math.abs(totalWeight - 100) <= 0.2);
+    assert.ok(fullHousing.body.recommendation.recommendedOption);
+    assert.ok(!/snapdragon|5g connectivity|megapixel/i.test(JSON.stringify(fullHousing.body.criteria)));
+    // Matrix attributes are tailored to the housing comparison (no electronics/generic Category boilerplate)
+    const firstAltSpecs = fullHousing.body.alternatives[0]?.specs || {};
+    assert.ok(firstAltSpecs['Primary Advantage (Evaluated)']);
+    assert.ok(firstAltSpecs['Best Fit Context']?.toLowerCase().includes('housing') || firstAltSpecs['Best Fit Context']?.toLowerCase().includes('location'));
+    assert.equal(firstAltSpecs.Category, undefined);
+
+    // 4. Domain-specific structured attribute extractors work for non-electronics texts
+    const housingExtract = extractStructuredFactsFromText(
+      'Spacious 3 BHK apartment covering 1450 sq ft available at ₹28,000 monthly rent.',
+      'general',
+      { subDomain: 'real_estate' }
+    );
+    assert.equal(housingExtract.specs['Property Configuration'], '3 BHK');
+    assert.equal(housingExtract.specs['Floor Area'], '1450 sq ft');
+
+    const dietExtract = extractStructuredFactsFromText(
+      '100g serving gives 12g protein, 6.5g dietary fiber and 340 kcal.',
+      'general',
+      { subDomain: 'food_diet' }
+    );
+    assert.equal(dietExtract.specs['Protein Content'], '12g protein');
+    assert.equal(dietExtract.specs['Dietary Fiber'], '6.5g dietary fiber');
   });
 });

@@ -157,10 +157,21 @@ export function extractEntities({ description = '', alternatives = [], preferenc
     if (phrase) constraints.push(phrase);
   }
 
+  // Extract explicit use-case / context phrases (e.g., "for high-write IoT telemetry", "for coding and travel")
+  const useCasePhrases = [];
+  const forMatches = combined.matchAll(/\b(?:for|during|in|built for|used for)\s+([a-z0-9\s,&/+_-]{3,55})/gi);
+  for (const match of forMatches) {
+    const clause = cleanText(match[1])
+      .split(/\b(?:under|below|with|without|avoid|while|and\s+my)\b|[.;!?]/i)[0]
+      ?.trim();
+    if (clause && clause.length >= 3) useCasePhrases.push(clause);
+  }
+
   return {
     alternatives: resolvedAlternatives,
     budget,
     constraints: [...new Set(constraints)].slice(0, 6),
+    useCasePhrases: [...new Set(useCasePhrases)].slice(0, 4),
   };
 }
 

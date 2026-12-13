@@ -32,6 +32,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listChatSessions: () => request('/api/chat-sessions'),
+  deleteChatSession: (sessionId) =>
+    request(`/api/chat-sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    }),
+  listChats: (sessionId = 'default') =>
+    request(`/api/chats?sessionId=${encodeURIComponent(sessionId)}`),
+  clearChats: (sessionId = 'default') =>
+    request(`/api/chats?sessionId=${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    }),
   testLlm: (payload) =>
     request('/api/test-llm', {
       method: 'POST',
@@ -58,6 +69,12 @@ export const api = {
     if (search) params.set('search', search);
     if (domain && domain !== 'all') params.set('domain', domain);
     return request(`/api/history?${params.toString()}`);
+  },
+  getLearningInsights: ({ domain = '', alternatives = [] } = {}) => {
+    const params = new URLSearchParams();
+    if (domain) params.set('domain', domain);
+    if (alternatives?.length) params.set('alternatives', alternatives.join(','));
+    return request(`/api/learning-insights?${params.toString()}`);
   },
   getHistoryItem: (id) => request(`/api/history/${encodeURIComponent(id)}`),
   updateHistoryMeta: (id, payload) =>

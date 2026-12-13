@@ -7,6 +7,8 @@ export function buildGeminiRequest({
   apiKey,
   model,
   text,
+  messages = null,
+  systemInstruction = null,
   temperature = 0.4,
   responseMimeType = null,
   useGoogleSearch = false,
@@ -28,13 +30,43 @@ export function buildGeminiRequest({
     generationConfig.responseMimeType = responseMimeType;
   }
 
-  const body = {
-    contents: [
+  let contents;
+  if (Array.isArray(messages) && messages.length > 0) {
+    const normalized = [];
+    for (const msg of messages) {
+      const content = String(msg?.content || '').trim();
+      if (!content) continue;
+      const role = msg.role === 'assistant' || msg.role === 'model' ? 'model' : 'user';
+      const prev = normalized[normalized.length - 1];
+      if (prev && prev.role === role) {
+        prev.parts[0].text += `\n\n${content}`;
+      } else {
+        normalized.push({ role, parts: [{ text: content }] });
+      }
+    }
+    // Gemini API requires conversation to start with a user turn
+    while (normalized.length > 0 && normalized[0].role !== 'user') {
+      normalized.shift();
+    }
+    if (systemInstruction && normalized.length > 0) {
+      normalized[0].parts[0].text = `[Instructions]\n${systemInstruction}\n\n[User]\n${normalized[0].parts[0].text}`;
+    }
+    contents =
+      normalized.length > 0
+        ? normalized
+        : [{ ...(isExpressMode ? { role: 'user' } : {}), parts: [{ text: String(text || '') }] }];
+  } else {
+    const combinedText = systemInstruction ? `[Instructions]\n${systemInstruction}\n\n${text}` : text;
+    contents = [
       {
         ...(isExpressMode ? { role: 'user' } : {}),
-        parts: [{ text }],
+        parts: [{ text: combinedText }],
       },
-    ],
+    ];
+  }
+
+  const body = {
+    contents,
     generationConfig,
     ...(useGoogleSearch ? { tools: [{ google_search: {} }] } : {}),
   };
@@ -46,6 +78,8 @@ export async function callGeminiAPI({
   apiKey,
   model,
   text,
+  messages = null,
+  systemInstruction = null,
   temperature = 0.4,
   responseMimeType = null,
   useGoogleSearch = false,
@@ -71,6 +105,8 @@ export async function callGeminiAPI({
           apiKey: cleanKey,
           model: candidateModel,
           text,
+          messages,
+          systemInstruction,
           temperature,
           responseMimeType,
           useGoogleSearch: withSearch,
@@ -133,4 +169,30 @@ export async function callGeminiAPI({
   }
 
   return { text: null, engine: null, sources: [], error: lastError };
+}
+
+/**
+ * Safely parses JSON returned by LLMs even if wrapped in markdown code fences or prose.
+ */
+export function safeParseJsonObject(rawText) {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 }

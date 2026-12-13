@@ -6,10 +6,20 @@ import { DecisionDatabase } from './db/database.js';
 import { runDecisionPipeline, reweightAnalysis } from './engine/pipeline.js';
 import { DOMAIN_PROFILES, recognizeIntent } from './engine/nlpProcessor.js';
 import { processInput } from './engine/inputProcessor.js';
-import { generateClarifyingQuestions } from './engine/clarificationEngine.js';
+import {
+  generateClarifyingQuestions,
+  enhanceClarifyingQuestionsWithLLM,
+} from './engine/clarificationEngine.js';
+import { processNLP } from './engine/nlpProcessor.js';
+import { analyzeIntent } from './engine/intentAnalyzer.js';
+import { generateQuerySpecificCriteria } from './engine/criteriaGenerator.js';
+import { evaluateCriteriaRelevance } from './engine/relevanceEngine.js';
+import { validateCriteria } from './engine/criteriaValidator.js';
+import { buildConstraintProfile } from './engine/constraintEngine.js';
 import { WorkerManager } from './engine/workerManager.js';
-import { runAiSearchChat } from './engine/searchChatEngine.js';
 import { callGeminiAPI } from './engine/geminiClient.js';
+import { runGeminiChat } from './engine/geminiChatEngine.js';
+import { suggestSuitableComparisons } from './engine/learningEngine.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,9 +54,15 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
     res.json({
       status: 'ok',
       service: 'Nexora AI Decision Support Engine',
-      version: '1.1.0',
+      version: '1.2.0',
+      schemaVersion: db.getSchemaVersion(),
       historyCount: db.countDecisions(),
       serverLlmConfigured: Boolean(process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY),
+      configuredProviders: {
+        gemini: Boolean(process.env.GEMINI_API_KEY),
+        openai: Boolean(process.env.OPENAI_API_KEY),
+        ollama: ollamaModels.length > 0,
+      },
       worker: {
         autonomousWebWorker: true,
         ollamaAvailable: ollamaModels.length > 0,
@@ -58,7 +74,11 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
 
   // Async AI Worker Job endpoints
   app.post('/api/jobs', (req, res) => {
-    const payload = req.body || {};
+    const payload = { ...(req.body || {}) };
+    if (payload.options && typeof payload.options === 'object') {
+      const { preferredProvider, model, enableWebResearch } = payload.options;
+      payload.options = { preferredProvider, model, enableWebResearch };
+    }
     const job = workerManager.enqueueJob(payload);
     res.status(202).json(job);
   });
@@ -121,81 +141,251 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
     res.json({ domains });
   });
 
-  // AI Search & Conversational Assistant (Gemini / ChatGPT style)
+  // Gemini Chatbot Session History & Multi-Session CRUD (SQLite)
+  app.get('/api/chat-sessions', (_req, res) => {
+    res.json({ sessions: db.listChatSessions() });
+  });
+
+  app.delete('/api/chat-sessions/:sessionId', (req, res) => {
+    const deleted = db.deleteChatSession(req.params.sessionId);
+    res.json({ deleted, sessionId: req.params.sessionId });
+  });
+
+  app.get('/api/chats', (req, res) => {
+    const sessionId = String(req.query.sessionId || 'default');
+    const messages = db.listChatMessages(sessionId);
+    res.json({ sessionId, messages });
+  });
+
+  app.delete('/api/chats', (req, res) => {
+    const sessionId = String(req.query.sessionId || 'default');
+    const deletedCount = db.clearChatSession(sessionId);
+    res.json({ cleared: true, sessionId, deletedCount });
+  });
+
+  const persistGeminiChatTurn = ({ sessionId, query, result }) => {
+    db.saveChatMessage({
+      sessionId,
+      role: 'user',
+      content: String(query || '').trim(),
+    });
+    db.saveChatMessage({
+      sessionId,
+      role: 'assistant',
+      content: result.reply,
+      engine: result.engine,
+      sources: result.sources || [],
+      meta: {
+        citations: result.citations || [],
+        limitations: result.limitations || [],
+        geminiConnected: Boolean(result.geminiConnected),
+        followUpPrompts: result.followUpPrompts || [],
+      },
+    });
+  };
+
+  // Standalone Gemini Chatbot Endpoint (completely independent of Comparison tool)
   app.post('/api/chat', async (req, res) => {
     try {
       const {
         query,
         history = [],
-        activeAnalysis = null,
         enableWebResearch = true,
-        llmConfig = null,
+        model = null,
+        sessionId = 'default',
+        saveToHistory = true,
       } = req.body || {};
 
-      const resolvedLlm = llmConfig || {
-        provider: process.env.OPENAI_API_KEY ? 'openai' : process.env.GEMINI_API_KEY ? 'gemini' : null,
-        apiKey: process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY || null,
-        ollamaUrl: process.env.OLLAMA_URL || null,
-      };
-
-      const result = await runAiSearchChat({
+      const result = await runGeminiChat({
         query,
         history,
-        activeAnalysis,
         enableWebResearch,
-        llmConfig: resolvedLlm,
+        llmConfig: { model },
       });
 
-      res.json(result);
+      if (saveToHistory !== false) {
+        persistGeminiChatTurn({ sessionId, query, result });
+      }
+
+      res.json({ ...result, sessionId });
     } catch (err) {
       res.status(err.statusCode || 500).json({
-        error: err.message || 'AI Search failed.',
+        error: err.message || 'Gemini chat failed.',
       });
     }
   });
 
-  // Verify Gemini / OpenAI / Ollama connection directly from Settings modal
+  // Real-time Gemini-style SSE Streaming Endpoint
+  app.post('/api/chat/stream', async (req, res) => {
+    const {
+      query,
+      history = [],
+      enableWebResearch = true,
+      model = null,
+      sessionId = 'default',
+      saveToHistory = true,
+    } = req.body || {};
+
+    if (!String(query || '').trim()) {
+      return res.status(400).json({ error: 'Please enter a message for Gemini.' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    let closed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+      }
+    });
+
+    const emit = (eventName, payload) => {
+      if (closed) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      emit('status', {
+        message: process.env.GEMINI_API_KEY
+          ? enableWebResearch
+            ? 'Asking Google Gemini + Search Grounding...'
+            : 'Thinking with Google Gemini...'
+          : enableWebResearch
+          ? 'Searching verified academic & web sources...'
+          : 'Analyzing your question...',
+      });
+
+      const result = await runGeminiChat({
+        query,
+        history,
+        enableWebResearch,
+        llmConfig: { model },
+      });
+
+      if (closed) return;
+
+      const chunks = String(result.reply || '').match(/\S+\s*/g) || [String(result.reply || '')];
+      const stepSize = chunks.length > 140 ? 4 : chunks.length > 60 ? 2 : 1;
+      for (let i = 0; i < chunks.length; i += stepSize) {
+        if (closed) return;
+        emit('token', { delta: chunks.slice(i, i + stepSize).join('') });
+        await new Promise((r) => setTimeout(r, 12));
+      }
+
+      if (closed) return;
+      if (saveToHistory !== false) {
+        persistGeminiChatTurn({ sessionId, query, result });
+      }
+
+      emit('done', { ...result, sessionId });
+      res.end();
+    } catch (err) {
+      if (!closed) {
+        emit('error', { error: err.message || 'Gemini chat stream failed.' });
+        res.end();
+      }
+    }
+  });
+
+  // Verify server-side AI Worker engines (Auto Hybrid, Google Gemini, ChatGPT OpenAI, Autonomous Worker)
   app.post('/api/test-llm', async (req, res) => {
-    const { provider, apiKey, model, ollamaUrl } = req.body || {};
-    if (provider === 'gemini') {
-      if (!apiKey?.trim()) {
-        return res.status(400).json({ ok: false, message: 'Please enter a Gemini API key first.' });
+    const { provider = 'auto', model } = req.body || {};
+
+    if (provider === 'autonomous') {
+      return res.json({
+        ok: true,
+        engine: 'Autonomous Web + Academic + NLP Worker',
+        message: 'Ready (No API key required — OpenAlex, Crossref, PubMed, DuckDuckGo & Spec KB active)',
+      });
+    }
+
+    const testGemini = async () => {
+      const serverKey = process.env.GEMINI_API_KEY;
+      if (!serverKey) {
+        return {
+          status: 400,
+          body: { ok: false, message: 'GEMINI_API_KEY is not configured in server environment variables.' },
+        };
       }
       const result = await callGeminiAPI({
-        apiKey: apiKey.trim(),
+        apiKey: serverKey,
         model: model || undefined,
         text: 'Reply with the single word OK.',
         temperature: 0,
       });
       if (result?.text) {
-        return res.json({ ok: true, engine: result.engine, message: `Connected (${result.engine})` });
+        return { status: 200, body: { ok: true, engine: result.engine, message: `Connected (${result.engine})` } };
       }
-      return res.status(400).json({ ok: false, message: result?.error || 'Gemini API key verification failed.' });
-    }
+      return { status: 400, body: { ok: false, message: result?.error || 'Gemini API verification failed.' } };
+    };
 
-    if (provider === 'openai') {
-      if (!apiKey?.trim()) {
-        return res.status(400).json({ ok: false, message: 'Please enter an OpenAI API key first.' });
+    const testOpenAI = async () => {
+      const serverKey = process.env.OPENAI_API_KEY;
+      if (!serverKey) {
+        return {
+          status: 400,
+          body: { ok: false, message: 'OPENAI_API_KEY is not configured in server environment variables.' },
+        };
       }
+      const resolvedModel = model || 'gpt-4o-mini';
       try {
         const r = await fetch('https://api.openai.com/v1/chat/completions', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey.trim()}` },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serverKey}` },
           body: JSON.stringify({
-            model: model || 'gpt-4o-mini',
+            model: resolvedModel,
             max_tokens: 5,
             messages: [{ role: 'user', content: 'Say OK' }],
           }),
           signal: AbortSignal.timeout(10000),
         });
-        if (r.ok) return res.json({ ok: true, engine: 'OpenAI GPT', message: 'Connected (OpenAI GPT)' });
-        return res.status(400).json({ ok: false, message: `OpenAI HTTP ${r.status}` });
+        if (r.ok) {
+          return {
+            status: 200,
+            body: { ok: true, engine: `ChatGPT (${resolvedModel})`, message: `Connected (ChatGPT · ${resolvedModel})` },
+          };
+        }
+        let msg = `OpenAI HTTP ${r.status}`;
+        try {
+          const errJson = await r.json();
+          if (errJson?.error?.message) msg = errJson.error.message;
+        } catch {}
+        return { status: 400, body: { ok: false, message: msg } };
       } catch (err) {
-        return res.status(400).json({ ok: false, message: err?.message || 'OpenAI connection failed.' });
+        return { status: 400, body: { ok: false, message: err?.message || 'OpenAI connection failed.' } };
       }
+    };
+
+    if (provider === 'gemini') {
+      const out = await testGemini();
+      return res.status(out.status).json(out.body);
     }
 
-    const base = ollamaUrl || process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
+    if (provider === 'openai' || provider === 'chatgpt') {
+      const out = await testOpenAI();
+      return res.status(out.status).json(out.body);
+    }
+
+    if (provider === 'auto') {
+      if (process.env.GEMINI_API_KEY) {
+        const out = await testGemini();
+        if (out.status === 200) return res.status(200).json(out.body);
+      }
+      if (process.env.OPENAI_API_KEY) {
+        const out = await testOpenAI();
+        if (out.status === 200) return res.status(200).json(out.body);
+      }
+      return res.json({
+        ok: true,
+        engine: 'Auto Hybrid -> Autonomous Worker',
+        message: 'Ready via Autonomous Web + Academic Worker (set GEMINI_API_KEY or OPENAI_API_KEY on server to enable Cloud LLM boost)',
+      });
+    }
+
+    const base = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
     try {
       const r = await fetch(`${base}/api/tags`, { signal: AbortSignal.timeout(1500) });
       if (r.ok) {
@@ -226,34 +416,118 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
     });
   });
 
-  // Smart Clarifying Questions endpoint (asks context/background questions before final decision)
-  app.post('/api/clarify', (req, res) => {
+  // Smart Clarifying Questions + Query-Specific Criteria Review endpoint
+  app.post('/api/clarify', async (req, res) => {
     try {
-      const { description = '', alternatives = [], preferences = '' } = req.body || {};
+      const {
+        description = '',
+        alternatives = [],
+        preferences = '',
+        customCriteria = null,
+        useLlmRefine = true,
+        preferredProvider = 'auto',
+        model = null,
+      } = req.body || {};
       const inputStage = processInput({ description, alternatives, preferences });
       if (inputStage.entities.alternatives.length < 2) {
         return res.status(400).json({
           error: 'Please enter at least two alternatives or options to compare.',
         });
       }
-      const intent = recognizeIntent(inputStage);
-      const { isPairSpecific, questions } = generateClarifyingQuestions({
-        alternatives: inputStage.entities.alternatives,
-        domain: intent.domain,
+      const nlpStage = processNLP(inputStage, customCriteria);
+      const intentAnalysis = analyzeIntent({
+        inputStage,
+        nlpIntent: nlpStage.intent,
       });
-      return res.json({
-        domain: intent.domain,
-        domainLabel: intent.domainLabel,
+
+      const generatedMeta = generateQuerySpecificCriteria({
+        intentAnalysis,
+        inputStage,
+        customCriteria,
+      });
+      const relevanceResult =
+        generatedMeta.mode === 'user_reviewed'
+          ? {
+              selectedCriteria: generatedMeta.candidateCriteria,
+              conditionalCriteria: [],
+              excludedCriteria: [],
+            }
+          : evaluateCriteriaRelevance({
+              candidateCriteria: generatedMeta.candidateCriteria,
+              intentAnalysis,
+              inputStage,
+            });
+      const validated = validateCriteria({ criteria: relevanceResult.selectedCriteria });
+      const constraintProfile = buildConstraintProfile({
+        intentAnalysis,
+        criteria: validated.validCriteria,
+        statedAssumptions: nlpStage.statedAssumptions || [],
+      });
+
+      const clarifyMeta = generateClarifyingQuestions({
         alternatives: inputStage.entities.alternatives,
-        isPairSpecific,
-        questions,
+        domain: nlpStage.intent.domain,
+        subDomain: nlpStage.intent.subDomain,
+        domainLabel: nlpStage.intent.domainLabel,
+        description: inputStage.cleanedDescription,
+        preferences: inputStage.cleanedPreferences,
+        budget: inputStage.entities.budget,
+        constraints: inputStage.entities.constraints,
+        useCasePhrases: inputStage.entities.useCasePhrases,
+        criteria: validated.validCriteria,
+      });
+
+      let finalQuestions = clarifyMeta.questions;
+      let isLlmTailored = clarifyMeta.isLlmTailored;
+      if (useLlmRefine && !clarifyMeta.isPairSpecific) {
+        const refined = await enhanceClarifyingQuestionsWithLLM({
+          alternatives: inputStage.entities.alternatives,
+          description: inputStage.cleanedDescription,
+          preferences: inputStage.cleanedPreferences,
+          domainLabel: nlpStage.intent.domainLabel,
+          criteria: validated.validCriteria,
+          baseQuestions: clarifyMeta.questions,
+          preferredProvider,
+          model,
+        });
+        finalQuestions = refined.questions;
+        isLlmTailored = refined.isLlmTailored;
+      }
+
+      return res.json({
+        domain: nlpStage.intent.domain,
+        subDomain: nlpStage.intent.subDomain || null,
+        domainLabel: nlpStage.intent.domainLabel,
+        alternatives: inputStage.entities.alternatives,
+        isPairSpecific: clarifyMeta.isPairSpecific,
+        isLlmTailored,
+        detectedContext: clarifyMeta.detectedContext,
+        skipSuggested: intentAnalysis.contextSufficiency === 'high',
+        intentAnalysis: {
+          primaryObjective: intentAnalysis.primaryObjective,
+          intendedUseCase: intentAnalysis.intendedUseCase,
+          contextSufficiency: intentAnalysis.contextSufficiency,
+          explicitInformation: intentAnalysis.explicitInformation,
+          inferredInformation: intentAnalysis.inferredInformation,
+          unknownInformation: intentAnalysis.unknownInformation,
+        },
+        criteriaPreview: {
+          selected: validated.validCriteria,
+          conditional: relevanceResult.conditionalCriteria,
+          excluded: [
+            ...relevanceResult.excludedCriteria,
+            ...validated.rejectedCriteria.map((r) => ({ ...r.criterion, relevanceDecisionReason: r.reason })),
+          ],
+        },
+        constraintSummary: constraintProfile,
+        questions: finalQuestions,
       });
     } catch (err) {
       return res.status(500).json({ error: err.message || 'Failed to generate follow-up questions.' });
     }
   });
 
-  // Primary Decision Analysis endpoint (runs full 6-stage pipeline & saves to SQLite)
+  // Primary Decision Analysis endpoint (runs full query-adaptive pipeline & saves to SQLite)
   app.post('/api/analyze', async (req, res) => {
     try {
       const {
@@ -263,10 +537,20 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
         preferences,
         clarificationAnswers,
         customCriteria,
+        userHardConstraints,
         options,
         saveToHistory = true,
       } = req.body || {};
 
+      const safeOptions = options && typeof options === 'object'
+        ? {
+            enableWebResearch: options.enableWebResearch,
+            preferredProvider: options.preferredProvider,
+            model: options.model,
+          }
+        : {};
+
+      const pastDecisions = db.listFullDecisions(35);
       const analysis = await runDecisionPipeline({
         title,
         description,
@@ -274,7 +558,9 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
         preferences,
         clarificationAnswers,
         customCriteria,
-        options,
+        userHardConstraints,
+        pastDecisions,
+        options: safeOptions,
       });
 
       const saved = saveToHistory ? db.saveDecision(analysis) : analysis;
@@ -285,6 +571,23 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
         error: err.message || 'Failed to execute Nexora AI decision pipeline.',
       });
     }
+  });
+
+  // Learned Comparison Insights & Suitable Comparison Recommendations endpoint
+  app.get('/api/learning-insights', (req, res) => {
+    const domain = req.query.domain ? String(req.query.domain).trim() : null;
+    const rawAlts = req.query.alternatives ? String(req.query.alternatives) : '';
+    const alternatives = rawAlts
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const pastDecisions = db.listFullDecisions(35);
+    const suggestions = suggestSuitableComparisons({
+      pastDecisions,
+      currentDomain: domain || null,
+      currentAlternatives: alternatives,
+    });
+    res.json(suggestions);
   });
 
   // Live What-If Re-Weighting & Profile Re-Personalization endpoint
@@ -360,11 +663,11 @@ export async function createServer({ dbPath, enableSeed = true } = {}) {
 async function seedInitialDecisions(db) {
   const samples = [
     {
-      title: 'Indian Flagship Comparison: OnePlus 13 vs iPhone 16 Pro vs Galaxy S25 Ultra',
+      title: 'Postgraduate Career Choice: MCA vs MBA after B.Sc Computer Science',
       description:
-        'Looking for a 5G flagship smartphone in India under ₹1,25,000 with great camera quality, strong battery backup, fast charging, and reliable Pan-India service.',
-      alternatives: ['OnePlus 13', 'iPhone 16 Pro', 'Samsung Galaxy S25 Ultra'],
-      preferences: 'Prioritize value for money, battery endurance, camera quality, and 5G support',
+        'B.Sc Computer Science graduate choosing between MCA and MBA for strong placements, career growth, and fee ROI under ₹6,00,000.',
+      alternatives: ['MCA', 'MBA'],
+      preferences: 'placement outcomes, long-term career opportunities, fee ROI',
       options: { enableWebResearch: false },
     },
     {

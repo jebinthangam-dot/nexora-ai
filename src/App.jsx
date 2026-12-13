@@ -8,8 +8,10 @@ import {
   Bot,
   Terminal,
   X,
-  Moon,
-  Sun,
+  Menu,
+  Sparkles,
+  Scale,
+  Layers,
 } from 'lucide-react';
 import { api } from './api.js';
 import { DecisionInputForm } from './components/DecisionInputForm.jsx';
@@ -17,15 +19,16 @@ import { ClarificationStep } from './components/ClarificationStep.jsx';
 import { ComparisonDashboard } from './components/ComparisonDashboard.jsx';
 import { HistoryView } from './components/HistoryView.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
-import { AiSearchPanel } from './components/AiSearchPanel.jsx';
+import { GeminiChatPanel } from './components/GeminiChatPanel.jsx';
+import { ArchitectureView } from './components/ArchitectureView.jsx';
 
 const PIPELINE_STEPS = [
-  'Stage 1–2: Input Processing (Cleaning, Tokenization & INR/Entity Extraction)',
-  'Stage 3: NLP Processing (Intent Recognition & Criteria Extraction)',
-  'Stage 4a: Autonomous AI Worker (Parallel Web & Spec Research)',
-  'Stage 4b: AI Analysis Engine (Pros, Cons, Risks & Benefits)',
-  'Stage 5: Weighted Scoring (Normalization & Profile Fit Ranking)',
-  'Stage 6: Recommendation Engine (Personalized Rationale & Why-Best Guide)',
+  'Stage 1–2: Input Processing (Cleaning, Tokenization & Entity/Budget Extraction)',
+  'Stage 3: NLP Category Detection & Justified Criteria Weighting',
+  'Stage 4a: Hybrid AI Worker (OpenAlex, Crossref, PubMed, Spec DB & Web APIs)',
+  'Stage 4b: Option-Level Analysis (Real-World Guidance, Pros, Cons, Risks)',
+  'Stage 5: Deterministic Weighted Scoring & Profile Fit Ranking',
+  'Stage 6: Final Evidence-Based Decision Report & Recommendations',
 ];
 
 export default function App() {
@@ -39,44 +42,49 @@ export default function App() {
   const [error, setError] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [workerHealth, setWorkerHealth] = useState(null);
-  const [darkMode, setDarkMode] = useState(() => {
-    try {
-      return localStorage.getItem('nexora_dark_mode') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [architectureOpen, setArchitectureOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [healthInfo, setHealthInfo] = useState(null);
   const resultsRef = useRef(null);
 
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-    try {
-      localStorage.setItem('nexora_dark_mode', String(darkMode));
-    } catch {}
-  }, [darkMode]);
-
+  // Non-secret preferences only (API keys live strictly on the server)
   const [aiSettings, setAiSettings] = useState(() => {
     try {
-      const saved = localStorage.getItem('nexora_ai_settings');
-      return saved
-        ? JSON.parse(saved)
-        : { provider: '', apiKey: '', ollamaUrl: 'http://127.0.0.1:11434', model: '', enableWebResearch: true };
-    } catch {
-      return { provider: '', apiKey: '', ollamaUrl: 'http://127.0.0.1:11434', model: '', enableWebResearch: true };
-    }
+      const saved = localStorage.getItem('nexora_ai_prefs');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        const allowed = ['auto', 'gemini', 'openai', 'autonomous'];
+        return {
+          preferredProvider: allowed.includes(parsed.preferredProvider) ? parsed.preferredProvider : 'auto',
+          model: parsed.model || '',
+          enableWebResearch: parsed.enableWebResearch !== false,
+        };
+      }
+    } catch {}
+    return { preferredProvider: 'auto', model: '', enableWebResearch: true };
   });
 
   useEffect(() => {
+    // Ensure legacy secret key entries are never kept in browser storage
+    try {
+      localStorage.removeItem('nexora_ai_settings');
+    } catch {}
+
     api.health()
-      .then((h) => setWorkerHealth(h.worker || null))
+      .then((h) => setHealthInfo(h || null))
       .catch(() => {});
   }, []);
 
   const handleSaveSettings = (next) => {
-    setAiSettings(next);
+    const allowed = ['auto', 'gemini', 'openai', 'autonomous'];
+    const safePrefs = {
+      preferredProvider: allowed.includes(next.preferredProvider) ? next.preferredProvider : 'auto',
+      model: next.model || '',
+      enableWebResearch: next.enableWebResearch !== false,
+    };
+    setAiSettings(safePrefs);
     try {
-      localStorage.setItem('nexora_ai_settings', JSON.stringify(next));
+      localStorage.setItem('nexora_ai_prefs', JSON.stringify(safePrefs));
     } catch {}
   };
 
@@ -106,9 +114,7 @@ export default function App() {
             es?.close();
             finish(reject, new Error(job.error || 'AI Worker job failed'));
           }
-        } catch {
-          // retry on next interval
-        }
+        } catch {}
       };
 
       if (typeof EventSource !== 'undefined') {
@@ -146,24 +152,27 @@ export default function App() {
       }
     });
 
-  const executeWorkerAnalysis = async (formPayload, clarificationAnswers = {}) => {
+  const executeWorkerAnalysis = async (
+    formPayload,
+    clarificationAnswers = {},
+    reviewedCriteria = null,
+    userHardConstraints = []
+  ) => {
     setError('');
     setIsAnalyzing(true);
     setActiveStageIdx(0);
-    setWorkerLogs(['Dispatching job to Nexora AI Worker...']);
+    setWorkerLogs(['Dispatching job to Nexora Hybrid AI Worker...']);
 
     try {
       const job = await api.startWorkerJob({
         ...formPayload,
+        customCriteria: reviewedCriteria || formPayload.customCriteria,
+        userHardConstraints,
         clarificationAnswers,
         options: {
           enableWebResearch: aiSettings.enableWebResearch,
-          ollamaUrl: aiSettings.ollamaUrl,
-          model: aiSettings.model,
-          llmConfig:
-            (aiSettings.provider === 'gemini' || aiSettings.provider === 'openai') && aiSettings.apiKey
-              ? { provider: aiSettings.provider, apiKey: aiSettings.apiKey, model: aiSettings.model || undefined }
-              : null,
+          preferredProvider: aiSettings.preferredProvider,
+          model: aiSettings.model || undefined,
         },
       });
 
@@ -194,6 +203,9 @@ export default function App() {
         alternatives: formPayload.alternatives,
         description: formPayload.description,
         preferences: formPayload.preferences,
+        customCriteria: formPayload.customCriteria,
+        preferredProvider: aiSettings.preferredProvider,
+        model: aiSettings.model || undefined,
       });
       setPendingPayload(formPayload);
       setClarifyData(clarify);
@@ -248,122 +260,202 @@ export default function App() {
     }, 100);
   };
 
+  const configured = healthInfo?.configuredProviders || {};
   const activeWorkerLabel =
-    (aiSettings.provider === 'gemini' || aiSettings.provider === 'openai') && aiSettings.apiKey
-      ? `AI Worker: ${aiSettings.provider.toUpperCase()}`
-      : workerHealth?.ollamaAvailable
-      ? `AI Worker: Ollama (${workerHealth.ollamaModels[0]})`
-      : 'AI Worker: Autonomous';
+    aiSettings.preferredProvider === 'autonomous'
+      ? 'Worker: Autonomous'
+      : aiSettings.preferredProvider === 'openai' || (!configured.gemini && configured.openai)
+      ? 'Worker: ChatGPT + Web'
+      : configured.gemini || aiSettings.preferredProvider === 'gemini'
+      ? 'Worker: Gemini + Web'
+      : 'Worker: Auto Hybrid';
+
+  const scrollToSection = (id) => {
+    setMobileMenuOpen(false);
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   return (
-    <div className="min-h-screen flex flex-col text-slate-900">
-      {/* Clean Single Main Page Header with Top Brand Accent */}
-      <header className="no-print sticky top-0 z-30 border-b border-indigo-100/90 bg-white/80 backdrop-blur-md shadow-[0_4px_24px_-12px_rgba(79,70,229,0.2)]">
-        <div className="h-0.5 w-full bg-gradient-to-r from-fuchsia-500 via-indigo-500 to-cyan-400" />
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 shrink-0 items-center justify-center rounded-xl border border-indigo-200/80 bg-white px-2.5 py-1 shadow-xs">
+    <div className="min-h-screen flex flex-col bg-[#050a0e] text-slate-100 overflow-x-hidden">
+      {/* Clean Responsive Sticky Header */}
+      <header className="no-print sticky top-0 z-30 border-b border-teal-500/15 bg-[#050a0e]/90 backdrop-blur-xl">
+        <div className="h-0.5 w-full bg-gradient-to-r from-emerald-400 via-teal-400 to-amber-400" />
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/35 bg-gradient-to-br from-slate-900 to-emerald-950/60 px-2.5 py-1 shadow-sm shadow-emerald-500/15">
               <img
                 src="/nexora-logo.png"
                 alt="Nexora AI Logo"
-                className="h-8 sm:h-9 w-auto object-contain drop-shadow-[0_1px_6px_rgba(56,189,248,0.28)]"
+                className="h-7 sm:h-8 w-auto object-contain"
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-extrabold tracking-tight nexora-gradient-text">
+                <h1 className="text-base sm:text-lg font-extrabold tracking-tight nexora-gradient-text truncate">
                   NEXORA AI
                 </h1>
-                <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-emerald-200/70 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                <span className="hidden lg:inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                   <Bot className="h-3 w-3" />
                   {activeWorkerLabel}
                 </span>
               </div>
-              <p className="text-xs text-slate-500">
-                Personalized Decision Support &amp; Multi-Criteria Comparative Analysis
+              <p className="hidden sm:block text-xs text-slate-400 truncate">
+                Universal Decision Intelligence · Evidence &amp; Multi-Criteria Comparison
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          {/* Desktop Navigation */}
+          <nav className="hidden md:flex items-center gap-1.5 rounded-2xl border border-slate-800/90 bg-slate-900/75 p-1">
             <button
               type="button"
-              onClick={() => setDarkMode((d) => !d)}
-              aria-label="Toggle dark mode"
-              title={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 shadow-2xs transition hover:border-indigo-300 hover:bg-indigo-50/40 cursor-pointer"
+              onClick={() => scrollToSection('gemini-chat-section')}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-teal-500/30 bg-teal-500/12 px-3 py-1.5 text-xs font-semibold text-teal-200 hover:border-teal-400/60 hover:bg-teal-500/20 cursor-pointer transition"
             >
-              {darkMode ? <Sun className="h-3.5 w-3.5 text-amber-500" /> : <Moon className="h-3.5 w-3.5 text-indigo-600" />}
+              <Sparkles className="h-3.5 w-3.5 text-teal-300" />
+              Gemini Chat
             </button>
-
+            <button
+              type="button"
+              onClick={() => scrollToSection('compare-section')}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800/80 hover:text-emerald-300 cursor-pointer transition"
+            >
+              <Scale className="h-3.5 w-3.5 text-emerald-400" />
+              Compare
+            </button>
             <button
               type="button"
               onClick={() => setHistoryOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-2xs transition hover:border-indigo-300 hover:bg-indigo-50/40 cursor-pointer"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800/80 hover:text-amber-300 cursor-pointer transition"
             >
-              <History className="h-3.5 w-3.5 text-indigo-600" />
+              <History className="h-3.5 w-3.5 text-amber-400" />
               History
             </button>
-
+            <button
+              type="button"
+              onClick={() => setArchitectureOpen(true)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800/80 hover:text-teal-300 cursor-pointer transition"
+            >
+              <Layers className="h-3.5 w-3.5 text-teal-400" />
+              Architecture
+            </button>
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2 text-xs font-semibold text-indigo-700 shadow-2xs transition hover:bg-indigo-100/70 cursor-pointer"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 cursor-pointer transition"
+            >
+              <Settings className="h-3.5 w-3.5 text-emerald-300" />
+              AI Status
+            </button>
+          </nav>
+
+          {/* Mobile Hamburger Button */}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-label="Toggle navigation menu"
+            className="md:hidden inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border border-teal-500/25 bg-slate-900 text-slate-200 cursor-pointer"
+          >
+            {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+        </div>
+
+        {/* Mobile Collapsible Navigation Drawer */}
+        {mobileMenuOpen && (
+          <div className="md:hidden border-t border-teal-500/15 bg-[#060c11] px-4 py-3 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => scrollToSection('gemini-chat-section')}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-teal-500/35 bg-teal-500/12 px-3 py-2 text-xs font-semibold text-teal-200"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-teal-300" />
+              Gemini Chat
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('compare-section')}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200"
+            >
+              <Scale className="h-3.5 w-3.5 text-emerald-400" />
+              Compare
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setHistoryOpen(true);
+              }}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200"
+            >
+              <History className="h-3.5 w-3.5 text-amber-400" />
+              History
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setArchitectureOpen(true);
+              }}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200"
+            >
+              <Layers className="h-3.5 w-3.5 text-teal-400" />
+              Architecture
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setSettingsOpen(true);
+              }}
+              className="col-span-2 inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-200"
             >
               <Settings className="h-3.5 w-3.5" />
-              AI Worker
+              {activeWorkerLabel} · Preferences
             </button>
           </div>
-        </div>
+        )}
       </header>
 
-      {/* Single Unified Main Page */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 space-y-8">
+      {/* Clearly Separated Vertical Sections */}
+      <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-6 sm:px-6 space-y-8">
         {error && (
-          <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-            <AlertCircle className="h-4 w-4 shrink-0" />
+          <div className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
             <span>{error}</span>
           </div>
         )}
 
-        {/* Gemini / ChatGPT-style AI Search Engine right on the Main Page */}
-        <AiSearchPanel
-          activeAnalysis={currentAnalysis}
-          aiSettings={aiSettings}
-          onQuickCompare={(optionsList) =>
-            handleInitialFormSubmit({
-              title: '',
-              alternatives: optionsList,
-              description: `Compare ${optionsList.join(' vs ')}`,
-              preferences: '',
-              askFollowUp: true,
-              customCriteria: null,
-            })
-          }
-        />
+        <GeminiChatPanel aiSettings={aiSettings} healthInfo={healthInfo} />
 
-        {/* Step 1 or Step 2 Input Section right on the Main Page */}
         {!clarifyData ? (
-          <DecisionInputForm onSubmit={handleInitialFormSubmit} isLoading={isAnalyzing} />
+          <DecisionInputForm
+            onSubmit={handleInitialFormSubmit}
+            isLoading={isAnalyzing}
+            refreshTrigger={currentAnalysis?.id || null}
+          />
         ) : (
           !isAnalyzing && (
             <ClarificationStep
               clarifyData={clarifyData}
-              onConfirm={(answers) => executeWorkerAnalysis(pendingPayload, answers)}
-              onSkip={() => executeWorkerAnalysis(pendingPayload, {})}
+              onConfirm={(answers, reviewedCriteria, hardConstraints) =>
+                executeWorkerAnalysis(pendingPayload, answers, reviewedCriteria, hardConstraints)
+              }
+              onSkip={(reviewedCriteria, hardConstraints) =>
+                executeWorkerAnalysis(pendingPayload, {}, reviewedCriteria, hardConstraints)
+              }
               onBack={() => setClarifyData(null)}
               isLoading={isAnalyzing}
             />
           )
         )}
 
-        {/* Live AI Worker Progress & Console */}
+        {/* Live Hybrid AI Worker Progress & Execution Log */}
         {isAnalyzing && (
-          <div className="nexora-glass-card rounded-2xl p-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="nexora-panel rounded-2xl p-5 sm:p-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
             <div className="space-y-3">
-              <div className="flex items-center gap-2.5 text-indigo-700 font-bold text-sm">
-                <Loader2 className="h-5 w-5 animate-spin" />
-                <span>Nexora AI Worker Active — Researching & Personalizing...</span>
+              <div className="flex items-center gap-2.5 text-cyan-300 font-bold text-sm">
+                <Loader2 className="h-5 w-5 animate-spin shrink-0" />
+                <span>Nexora Hybrid AI Worker Active — Gathering Evidence...</span>
               </div>
               <div className="space-y-2">
                 {PIPELINE_STEPS.map((label, idx) => {
@@ -372,20 +464,20 @@ export default function App() {
                   return (
                     <div
                       key={label}
-                      className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-xs ${
+                      className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs ${
                         active
-                          ? 'bg-indigo-50 font-semibold text-indigo-800'
+                          ? 'bg-indigo-500/20 font-semibold text-cyan-200 border border-indigo-500/30'
                           : done
-                          ? 'text-emerald-700'
-                          : 'text-slate-400'
+                          ? 'text-emerald-300'
+                          : 'text-slate-500'
                       }`}
                     >
                       {done ? (
-                        <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
                       ) : active ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-indigo-600 shrink-0" />
+                        <Loader2 className="h-4 w-4 animate-spin text-cyan-400 shrink-0" />
                       ) : (
-                        <span className="h-4 w-4 rounded-full border border-slate-300 shrink-0" />
+                        <span className="h-4 w-4 rounded-full border border-slate-700 shrink-0" />
                       )}
                       <span>{label}</span>
                     </div>
@@ -394,10 +486,10 @@ export default function App() {
               </div>
             </div>
 
-            <div className="rounded-xl bg-slate-900 p-4 text-slate-100 flex flex-col">
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-slate-100 flex flex-col">
               <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400 pb-2 border-b border-slate-800">
                 <Terminal className="h-3.5 w-3.5" />
-                <span>Live AI Worker Execution Log</span>
+                <span>Live Worker Execution Log</span>
               </div>
               <div className="mt-2 flex-1 max-h-48 overflow-y-auto space-y-1 font-mono text-[11px] text-slate-300">
                 {workerLogs.map((line, i) => (
@@ -410,9 +502,9 @@ export default function App() {
           </div>
         )}
 
-        {/* Comparison & Personalized Recommendation Results directly on the same Main Page */}
+        {/* Final Decision Report & Comparison Dashboard */}
         {currentAnalysis && !isAnalyzing && (
-          <div ref={resultsRef} className="pt-2 border-t border-slate-200">
+          <div ref={resultsRef} className="pt-4 border-t border-slate-800">
             <ComparisonDashboard
               analysis={currentAnalysis}
               onReweight={handleReweight}
@@ -421,39 +513,66 @@ export default function App() {
               isReweighting={isReweighting}
               onNewDecision={() => {
                 setClarifyData(null);
-                window.scrollTo({ top: 0, behavior: 'smooth' });
+                scrollToSection('compare-section');
               }}
+              onCompareSuggestion={(pack) =>
+                handleInitialFormSubmit({
+                  title: pack.title || '',
+                  alternatives: pack.alternatives || [],
+                  description: pack.description || '',
+                  preferences: pack.preferences || '',
+                  askFollowUp: false,
+                  customCriteria: null,
+                })
+              }
             />
           </div>
         )}
       </main>
 
-      <footer className="no-print border-t border-slate-200 bg-white py-4 px-4 text-center text-xs text-slate-500">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-2">
+      <footer className="no-print border-t border-teal-500/15 bg-[#04080c] py-5 px-4 text-center text-xs text-slate-400">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-2.5">
           <img
             src="/nexora-logo.png"
             alt="Nexora AI"
             className="h-5 w-auto object-contain"
           />
           <span>
-            Nexora AI — AI-Powered Intelligent Decision Support &amp; Multi-Criteria Comparative Recommendation System
+            Nexora AI — Evidence-Based Intelligent Decision Support &amp; Multi-Criteria Recommendation System
           </span>
         </div>
       </footer>
 
       {/* History Modal Drawer */}
       {historyOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-          <div className="relative max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-2xl bg-slate-50 p-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 sm:p-4 backdrop-blur-sm">
+          <div className="relative max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950 p-3 sm:p-4 shadow-2xl">
             <button
               type="button"
               onClick={() => setHistoryOpen(false)}
               aria-label="Close history"
-              className="absolute right-6 top-6 z-10 rounded-lg bg-white p-1.5 text-slate-500 shadow-xs hover:text-slate-800 cursor-pointer"
+              className="absolute right-5 top-5 z-10 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:text-white cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
             <HistoryView onLoadDecision={handleLoadHistoryDecision} />
+          </div>
+        </div>
+      )}
+
+      {/* Architecture Modal Drawer */}
+      {architectureOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 sm:p-4 backdrop-blur-sm">
+          <div className="relative max-h-[88vh] w-full max-w-5xl overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950 p-3 sm:p-4 shadow-2xl">
+            <button
+              type="button"
+              onClick={() => setArchitectureOpen(false)}
+              aria-label="Close architecture"
+              className="absolute right-5 top-5 z-10 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:text-white cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <ArchitectureView />
           </div>
         </div>
       )}
@@ -463,7 +582,7 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         settings={aiSettings}
         onSave={handleSaveSettings}
-        workerHealth={workerHealth}
+        healthInfo={healthInfo}
       />
     </div>
   );

@@ -7,7 +7,6 @@ import {
   Scale,
   Award,
   BarChart3,
-  History,
   Database,
   ArrowRight,
 } from 'lucide-react';
@@ -15,71 +14,71 @@ import {
 const STAGES = [
   {
     step: '01',
-    title: 'User Input Module',
+    title: 'User Input & Search',
     icon: User,
-    color: 'bg-indigo-50 text-indigo-700 border-indigo-200',
-    items: ['Decision Description', 'Alternatives (2–5 names)', 'Preferences & Budget', 'Evaluation Criteria'],
+    badge: 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300',
+    items: ['2–5 Alternatives', 'Situation & Budget', 'Priorities & Constraints', 'Smart Search Prompts'],
   },
   {
     step: '02',
     title: 'Input Processing',
     icon: FileText,
-    color: 'bg-sky-50 text-sky-700 border-sky-200',
-    items: ['Text Cleaning', 'Tokenization', 'Entity & Budget Extraction'],
+    badge: 'border-cyan-500/35 bg-cyan-500/15 text-cyan-300',
+    items: ['Text Cleaning', 'Tokenization', 'Budget & Entity Extraction', 'Constraint Detection'],
   },
   {
     step: '03',
-    title: 'NLP Processing',
+    title: 'NLP Category & Weights',
     icon: Brain,
-    color: 'bg-violet-50 text-violet-700 border-violet-200',
-    items: ['Intent Recognition', 'Domain Classification', 'Criteria & Weight Extraction'],
+    badge: 'border-purple-500/35 bg-purple-500/15 text-purple-300',
+    items: ['Category Detection', 'Category-Specific Criteria', 'Justified Weights (100%)', 'Explicit Assumptions'],
   },
   {
     step: '04',
-    title: 'AI Analysis Engine',
+    title: 'Hybrid AI Worker',
     icon: SearchCheck,
-    color: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-    items: ['Automated Research & Specs', 'Pros & Cons Analysis', 'Risk Identification', 'Benefit Evaluation'],
+    badge: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
+    items: ['OpenAlex, Crossref, PubMed', 'Curated Spec DB & Web APIs', 'Citation Verification', 'Real-World Guidance'],
   },
   {
     step: '05',
     title: 'Weighted Scoring',
     icon: Scale,
-    color: 'bg-amber-50 text-amber-700 border-amber-200',
-    items: ['Weight Assignment', 'Score Normalization (0–100)', 'Alternative Ranking'],
+    badge: 'border-amber-500/35 bg-amber-500/15 text-amber-300',
+    items: ['Deterministic Calculations', 'Normalized Weights (1.0)', 'Profile Fit Adjustment', 'Live What-If Recalc'],
   },
   {
     step: '06',
-    title: 'Recommendation Engine',
+    title: 'Decision Report',
     icon: Award,
-    color: 'bg-rose-50 text-rose-700 border-rose-200',
-    items: ['Top Option Selection', 'Confidence & Margin', 'Personalized Rationale'],
+    badge: 'border-rose-500/35 bg-rose-500/15 text-rose-300',
+    items: ['Best Overall / Budget / Perf', 'Option-Level Suitability', 'Long-Term Value', 'Honest Limitations'],
   },
   {
     step: '07',
-    title: 'Visualization Module',
+    title: 'Visual Dashboard',
     icon: BarChart3,
-    color: 'bg-cyan-50 text-cyan-700 border-cyan-200',
-    items: ['Radar & Bar Charts', 'Comparison Matrix Table', 'Interactive What-If Sliders'],
+    badge: 'border-sky-500/35 bg-sky-500/15 text-sky-300',
+    items: ['Responsive SVG Charts', 'Spec Matrix Table', 'Interactive Sliders', 'Print & JSON Export'],
   },
   {
     step: '08',
-    title: 'Decision History & Database',
+    title: 'SQLite & Persistence',
     icon: Database,
-    color: 'bg-slate-100 text-slate-800 border-slate-300',
-    items: ['Persistent SQLite Storage', 'Search & Filter History', 'Reload & Re-Weight'],
+    badge: 'border-slate-600 bg-slate-800 text-slate-200',
+    items: ['Versioned Migrations', 'Decisions & Notes DB', 'Gemini Chat & History DB', 'Server-Side Env Keys'],
   },
 ];
 
 export function ArchitectureView() {
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs space-y-6">
-      <div className="border-b border-slate-100 pb-4">
-        <h2 className="text-lg font-bold text-slate-900">
-          Nexora AI System Architecture (Block Diagram Implementation)
+    <div className="nexora-panel rounded-2xl p-4 sm:p-6 space-y-6">
+      <div className="border-b border-slate-800 pb-4">
+        <h2 className="text-base sm:text-lg font-bold text-slate-100">
+          Nexora AI Hybrid System Architecture
         </h2>
-        <p className="text-sm text-slate-500">
-          Every stage from the Nexora AI multi-criteria decision support block diagram is implemented end-to-end across the backend pipeline and interactive React dashboard.
+        <p className="text-xs sm:text-sm text-slate-400 mt-1">
+          Deterministic scoring &amp; weight math paired with verified research APIs (OpenAlex, Crossref, PubMed, DuckDuckGo, StackExchange) and optional server-side LLMs.
         </p>
       </div>
 
@@ -89,22 +88,22 @@ export function ArchitectureView() {
           return (
             <div
               key={stage.step}
-              className="relative rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
+              className="nexora-subpanel relative rounded-xl p-4 space-y-3"
             >
               <div className="flex items-center justify-between">
-                <span className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-bold ${stage.color}`}>
+                <span className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-bold ${stage.badge}`}>
                   <Icon className="h-3.5 w-3.5" />
                   Stage {stage.step}
                 </span>
                 {idx < STAGES.length - 1 && (
-                  <ArrowRight className="hidden lg:block h-4 w-4 text-slate-300" />
+                  <ArrowRight className="hidden lg:block h-4 w-4 text-slate-600" />
                 )}
               </div>
-              <h3 className="text-sm font-bold text-slate-900">{stage.title}</h3>
-              <ul className="space-y-1 text-xs text-slate-600">
+              <h3 className="text-sm font-bold text-slate-100">{stage.title}</h3>
+              <ul className="space-y-1.5 text-xs text-slate-400">
                 {stage.items.map((item) => (
-                  <li key={item} className="flex items-center gap-1.5">
-                    <span className="h-1 w-1 rounded-full bg-slate-400" />
+                  <li key={item} className="flex items-center gap-2">
+                    <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 shrink-0" />
                     <span>{item}</span>
                   </li>
                 ))}
@@ -114,8 +113,8 @@ export function ArchitectureView() {
         })}
       </div>
 
-      <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 p-4 text-xs text-indigo-900 leading-relaxed">
-        <strong>Hybrid Research Intelligence:</strong> Nexora AI works out-of-the-box with zero configuration using its verified multi-domain specification knowledge base, NLP domain synthesizer, and optional live Wikipedia knowledge lookup. You can also connect an OpenAI or Gemini API key in <strong>AI Settings</strong> for real-time generative research on niche or newly released products.
+      <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-4 text-xs text-indigo-200 leading-relaxed">
+        <strong>Security &amp; Evidence Integrity:</strong> All numeric scoring and weight normalization runs deterministically on the backend. API keys live strictly in server environment variables, and external academic/web references are separated from general reasoning and flagged if unverified or outdated.
       </div>
     </div>
   );

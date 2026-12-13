@@ -7,9 +7,64 @@
  */
 
 const FETCH_HEADERS = {
-  'User-Agent': 'NexoraAI/1.1 (https://localhost; DecisionSupportEngine)',
+  'User-Agent': 'NexoraAI/1.2 (https://localhost; DecisionSupportEngine)',
   Accept: 'application/json',
 };
+
+const SEARCH_CACHE = new Map();
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function getCachedSearch(key) {
+  const entry = SEARCH_CACHE.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > SEARCH_CACHE_TTL_MS) {
+    SEARCH_CACHE.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedSearch(key, value) {
+  if (SEARCH_CACHE.size >= 100) {
+    const oldest = SEARCH_CACHE.keys().next().value;
+    if (oldest) SEARCH_CACHE.delete(oldest);
+  }
+  SEARCH_CACHE.set(key, { value, ts: Date.now() });
+}
+
+export function clearWebSearchCache() {
+  SEARCH_CACHE.clear();
+}
+
+/**
+ * Bounded retry helper for transient network errors, 429s, and 5xx responses.
+ */
+async function fetchWithRetry(url, options = {}, { retries = 1, timeoutMs = 3200 } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...options,
+        headers: { ...FETCH_HEADERS, ...(options.headers || {}) },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) return res;
+      // Only retry explicit transient HTTP statuses (429 / 5xx)
+      const status = Number(res.status || 0);
+      if (status !== 429 && (status < 500 || status >= 600)) {
+        return res;
+      }
+      lastErr = new Error(`HTTP ${status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+    }
+  }
+  if (lastErr) throw lastErr;
+  return { ok: false };
+}
 
 const QUERY_STOP_WORDS = new Set([
   'what', 'who', 'where', 'when', 'why', 'how', 'which', 'is', 'are', 'was', 'were',
@@ -617,10 +672,36 @@ function stripHtmlTags(html = '') {
     .trim();
 }
 
+function extractFactFromDdgInfobox(infoboxFacts = [], qIntent = { type: 'general' }) {
+  if (!Array.isArray(infoboxFacts) || infoboxFacts.length === 0 || !qIntent || qIntent.type === 'general') {
+    return null;
+  }
+  const typeLabelMap = {
+    ceo: ['ceo', 'chief executive'],
+    founder: ['founder', 'founders', 'creator'],
+    capital: ['capital'],
+    headquarters: ['headquarters', 'location', 'based'],
+    founded_date: ['founded', 'established', 'born', 'released'],
+    currency: ['currency'],
+    population: ['population'],
+    author: ['author', 'writer'],
+    leader: [qIntent.roleHint || qIntent.label || 'leader'],
+  };
+  const targets = typeLabelMap[qIntent.type] || [];
+  for (const row of infoboxFacts) {
+    const lbl = String(row.label || '').toLowerCase();
+    if (targets.some((t) => t && lbl.includes(t))) {
+      return { label: qIntent.label || row.label, value: row.value, source: 'DuckDuckGo Infobox' };
+    }
+  }
+  return null;
+}
+
 /**
  * Queries DuckDuckGo Instant Answer JSON API (Abstract, Answer, Definition, Infobox, Related).
  */
 export async function fetchDuckDuckGoInstant(query) {
+  const qIntent = parseQuestionIntent(query);
   const tryFetch = async (term) => {
     const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(
       term
@@ -633,23 +714,24 @@ export async function fetchDuckDuckGoInstant(query) {
     const infoboxFacts = Array.isArray(data.Infobox?.content)
       ? data.Infobox.content
           .filter((c) => c?.label && c?.value && typeof c.value === 'string')
-          .slice(0, 5)
+          .slice(0, 6)
           .map((c) => ({ label: c.label, value: c.value }))
       : [];
     const related = flattenDdgRelated(data.RelatedTopics || []);
     if (!answer && !abstract && related.length === 0 && infoboxFacts.length === 0) return null;
+    const directFact = extractFactFromDdgInfobox(infoboxFacts, qIntent);
     return {
       heading: data.Heading || term,
       answer,
       abstract,
       infoboxFacts,
+      directFact,
       url: data.AbstractURL || data.DefinitionURL || '',
       related,
     };
   };
 
   try {
-    const qIntent = parseQuestionIntent(query);
     const cleaned = cleanSearchQuery(query);
     const primaryTerm = qIntent.type !== 'general' && qIntent.targetEntity ? qIntent.targetEntity : cleaned;
     const first = await tryFetch(primaryTerm);
@@ -764,8 +846,31 @@ function reconstructOpenAlexAbstract(invertedIndex) {
   return words.filter(Boolean).join(' ').slice(0, 450);
 }
 
+function normalizeDoiUrl(rawDoi = '') {
+  const clean = String(rawDoi || '').trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
+  return clean ? { doi: clean, doiUrl: `https://doi.org/${clean}` } : { doi: null, doiUrl: '' };
+}
+
+function isYearOutdated(year) {
+  const y = Number(year);
+  if (!Number.isFinite(y) || y < 1900) return false;
+  return new Date().getFullYear() - y >= 6;
+}
+
+function isScholarlyWorkRelevant(title = '', abstract = '', cleanedQuery = '') {
+  const tokens = getCoreTokens(cleanedQuery).filter(
+    (t) => t.length >= 3 && !/^(best|good|compare|versus|between|recommend|suggest|top|under|price|review|vs)$/.test(t)
+  );
+  if (tokens.length === 0) return true;
+  const hay = `${title} ${abstract}`.toLowerCase();
+  const hits = tokens.filter((t) => hay.includes(t)).length;
+  // Single distinctive term -> must match; multi-term -> require at least 1 strong token (or >=2 for 4+ token queries)
+  const minRequired = tokens.length >= 4 ? 2 : 1;
+  return hits >= minRequired;
+}
+
 /**
- * Queries OpenAlex free scholarly/concept API for science, engineering, health, economics & research topics.
+ * Queries OpenAlex scholarly API with verified authors, publication year, DOI, venue, and abstract.
  */
 export async function fetchOpenAlexKnowledge(query) {
   const cleaned = cleanSearchQuery(query);
@@ -773,19 +878,148 @@ export async function fetchOpenAlexKnowledge(query) {
   try {
     const url = `https://api.openalex.org/works?search=${encodeURIComponent(
       cleaned
-    )}&per-page=2&select=title,publication_year,doi,primary_location,abstract_inverted_index`;
-    const res = await fetch(url, { headers: FETCH_HEADERS, signal: AbortSignal.timeout(2600) });
+    )}&per-page=3&select=title,publication_year,doi,authorships,primary_location,abstract_inverted_index`;
+    const res = await fetchWithRetry(url, {}, { retries: 1, timeoutMs: 2800 });
     if (!res.ok) return [];
     const json = await res.json();
+    const currentYear = new Date().getFullYear();
+
     return (json?.results || [])
-      .filter((w) => w.title)
-      .map((w) => ({
-        title: w.title,
-        year: w.publication_year || null,
-        url: w.doi || w.primary_location?.landing_page_url || '',
-        abstract: reconstructOpenAlexAbstract(w.abstract_inverted_index),
-      }))
-      .filter((w) => w.abstract || w.url);
+      .filter((w) => w.title && (!w.publication_year || Number(w.publication_year) <= currentYear))
+      .map((w) => {
+        const authors = (w.authorships || [])
+          .map((a) => a?.author?.display_name)
+          .filter(Boolean)
+          .slice(0, 4);
+        const { doi, doiUrl } = normalizeDoiUrl(w.doi);
+        const landingUrl = w.primary_location?.landing_page_url || '';
+        const venue = w.primary_location?.source?.display_name || '';
+        const year = w.publication_year ? Number(w.publication_year) : null;
+        return {
+          title: String(w.title).trim(),
+          authors,
+          year,
+          doi,
+          venue,
+          url: doiUrl || landingUrl,
+          abstract: reconstructOpenAlexAbstract(w.abstract_inverted_index),
+          isOutdated: isYearOutdated(year),
+          sourceType: 'OpenAlex',
+        };
+      })
+      .filter((w) => w.url && (w.abstract || w.year || w.authors.length > 0) && isScholarlyWorkRelevant(w.title, w.abstract, cleaned))
+      .slice(0, 2);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Queries Crossref REST API for verified scholarly metadata (title, authors, year, DOI, journal).
+ */
+export async function fetchCrossrefWorks(query) {
+  const cleaned = cleanSearchQuery(query);
+  if (cleaned.length < 3) return [];
+  try {
+    const url = `https://api.crossref.org/works?query=${encodeURIComponent(
+      cleaned
+    )}&rows=2&select=title,author,DOI,published,published-print,published-online,container-title,URL`;
+    const res = await fetchWithRetry(url, {}, { retries: 1, timeoutMs: 2800 });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const currentYear = new Date().getFullYear();
+
+    return (json?.message?.items || [])
+      .filter((item) => Array.isArray(item.title) && item.title[0] && item.DOI)
+      .map((item) => {
+        const dateParts =
+          item.published?.['date-parts']?.[0] ||
+          item['published-online']?.['date-parts']?.[0] ||
+          item['published-print']?.['date-parts']?.[0] ||
+          [];
+        const year = Number(dateParts[0]) || null;
+        if (year && year > currentYear) return null;
+        const authors = (item.author || [])
+          .map((a) => [a.given, a.family].filter(Boolean).join(' ').trim())
+          .filter(Boolean)
+          .slice(0, 4);
+        const { doi, doiUrl } = normalizeDoiUrl(item.DOI);
+        const venue = Array.isArray(item['container-title']) ? item['container-title'][0] || '' : '';
+        return {
+          title: String(item.title[0]).trim(),
+          authors,
+          year,
+          doi,
+          venue,
+          url: doiUrl || item.URL || '',
+          abstract: '',
+          isOutdated: isYearOutdated(year),
+          sourceType: 'Crossref',
+        };
+      })
+      .filter((w) => w && w.url && isScholarlyWorkRelevant(w.title, '', cleaned))
+      .slice(0, 2);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Queries NCBI PubMed E-utilities for biomedical, healthcare, clinical, and nutrition research.
+ */
+export async function fetchPubMedArticles(query) {
+  const cleaned = cleanSearchQuery(query);
+  if (cleaned.length < 3) return [];
+  const isHealthQuery =
+    /\b(health|medical|medicine|clinical|hospital|doctor|therapy|treatment|drug|vaccine|symptom|disease|diabetes|heart|blood|vitamin|supplement|diet|nutrition|mental|anxiety|sleep|surgery|clinic|pharmacy|insurance|diagnosis|cancer|covid|infection|antibiotic|pain|protein|creatine)\b/i.test(
+      query
+    );
+  if (!isHealthQuery) return [];
+
+  try {
+    const esearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${encodeURIComponent(
+      cleaned
+    )}&retmax=2&retmode=json&sort=relevance`;
+    const sr = await fetchWithRetry(esearchUrl, {}, { retries: 1, timeoutMs: 2800 });
+    if (!sr.ok) return [];
+    const sj = await sr.json();
+    const ids = (sj?.esearchresult?.idlist || []).filter(Boolean).slice(0, 2);
+    if (ids.length === 0) return [];
+
+    const esummaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${encodeURIComponent(
+      ids.join(',')
+    )}&retmode=json`;
+    const sumRes = await fetchWithRetry(esummaryUrl, {}, { retries: 1, timeoutMs: 2800 });
+    if (!sumRes.ok) return [];
+    const sumJson = await sumRes.json();
+    const resultMap = sumJson?.result || {};
+
+    return ids
+      .map((pmid) => {
+        const rec = resultMap[pmid];
+        if (!rec || !rec.title) return null;
+        const yearMatch = String(rec.pubdate || '').match(/\b(19|20)\d{2}\b/);
+        const year = yearMatch ? Number(yearMatch[0]) : null;
+        const authors = (rec.authors || [])
+          .map((a) => a?.name)
+          .filter(Boolean)
+          .slice(0, 4);
+        const doiObj = (rec.articleids || []).find((a) => a?.idtype === 'doi');
+        const { doi } = normalizeDoiUrl(doiObj?.value || '');
+        return {
+          title: String(rec.title).replace(/\.$/, '').trim(),
+          authors,
+          year,
+          doi,
+          pmid: String(pmid),
+          venue: rec.fulljournalname || rec.source || 'PubMed',
+          url: `https://pubmed.ncbi.nlm.nih.gov/${encodeURIComponent(String(pmid))}/`,
+          abstract: '',
+          isOutdated: isYearOutdated(year),
+          sourceType: 'PubMed',
+        };
+      })
+      .filter(Boolean);
   } catch {
     return [];
   }
@@ -801,7 +1035,7 @@ export async function fetchWikidataSearch(query) {
     const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(
       cleaned
     )}&language=en&limit=3&format=json`;
-    const res = await fetch(url, { headers: FETCH_HEADERS, signal: AbortSignal.timeout(2400) });
+    const res = await fetchWithRetry(url, {}, { retries: 1, timeoutMs: 2400 });
     if (!res.ok) return [];
     const json = await res.json();
     return (json?.search || [])
@@ -818,33 +1052,117 @@ export async function fetchWikidataSearch(query) {
 }
 
 /**
- * Runs multi-source live search in parallel.
- * Supports `{ includeWikipedia: false }` when Wikipedia should be excluded.
+ * Deduplicates verified academic & reference citations without fabricating missing metadata.
  */
-export async function searchWebLive(query, { includeWikipedia = true } = {}) {
-  const [wiki, ddg, techHits, openAlex, wikidata] = await Promise.all([
+export function buildVerifiedCitations({ wiki, ddg, techHits, openAlex, crossref, pubmed }) {
+  const citations = [];
+  const seenKey = new Set();
+
+  const pushCitation = (entry) => {
+    if (!entry?.title || !entry?.url) return;
+    const dedup = entry.doi ? `doi:${entry.doi.toLowerCase()}` : `url:${entry.url.toLowerCase()}`;
+    if (seenKey.has(dedup)) return;
+    seenKey.add(dedup);
+    citations.push({
+      title: entry.title,
+      authors: Array.isArray(entry.authors) ? entry.authors : [],
+      year: entry.year || null,
+      doi: entry.doi || null,
+      pmid: entry.pmid || null,
+      venue: entry.venue || null,
+      url: entry.url,
+      sourceType: entry.sourceType,
+      isOutdated: Boolean(entry.isOutdated),
+      supportsClaim: entry.supportsClaim || null,
+    });
+  };
+
+  for (const pm of pubmed || []) {
+    pushCitation({
+      ...pm,
+      supportsClaim: `Peer-reviewed biomedical citation (${pm.venue || 'PubMed'})`,
+    });
+  }
+  for (const oa of openAlex || []) {
+    pushCitation({
+      ...oa,
+      supportsClaim: oa.abstract
+        ? `Academic abstract: ${oa.abstract.slice(0, 140)}...`
+        : 'Scholarly publication indexed in OpenAlex',
+    });
+  }
+  for (const cr of crossref || []) {
+    pushCitation({
+      ...cr,
+      supportsClaim: `DOI-verified publication${cr.venue ? ` in ${cr.venue}` : ''}`,
+    });
+  }
+  if (wiki?.url) {
+    pushCitation({
+      title: wiki.title,
+      url: wiki.url,
+      sourceType: 'Wikipedia',
+      supportsClaim: 'Background entity & factual summary',
+    });
+  }
+  if (ddg?.url) {
+    pushCitation({
+      title: ddg.heading || 'DuckDuckGo Reference',
+      url: ddg.url,
+      sourceType: 'DuckDuckGo IA',
+      supportsClaim: ddg.abstract ? ddg.abstract.slice(0, 140) : 'Reference overview',
+    });
+  }
+  for (const h of techHits || []) {
+    if (h.url) {
+      pushCitation({
+        title: h.title,
+        url: h.url,
+        sourceType: h.source || 'Community',
+        supportsClaim: h.answerSnippet
+          ? `Verified technical discussion: ${h.answerSnippet.slice(0, 130)}...`
+          : `Community thread (${h.points || 0} score)`,
+      });
+    }
+  }
+
+  return citations.slice(0, 8);
+}
+
+/**
+ * Runs multi-source live search in parallel with caching and verified citations.
+ */
+export async function searchWebLive(
+  query,
+  { includeWikipedia = true, includeAcademic = true, useCache = true } = {}
+) {
+  const cacheKey = `${String(query).trim().toLowerCase()}::w=${includeWikipedia}::a=${includeAcademic}`;
+  if (useCache) {
+    const cached = getCachedSearch(cacheKey);
+    if (cached) return cached;
+  }
+
+  const [wiki, ddg, techHits, openAlex, crossref, pubmed, wikidata] = await Promise.all([
     includeWikipedia ? fetchWikipediaDetailed(query) : Promise.resolve(null),
     fetchDuckDuckGoInstant(query),
     fetchTechCommunityInsights(query),
-    fetchOpenAlexKnowledge(query),
+    includeAcademic ? fetchOpenAlexKnowledge(query) : Promise.resolve([]),
+    includeAcademic ? fetchCrossrefWorks(query) : Promise.resolve([]),
+    includeAcademic ? fetchPubMedArticles(query) : Promise.resolve([]),
     includeWikipedia ? fetchWikidataSearch(query) : Promise.resolve([]),
   ]);
 
+  const citations = buildVerifiedCitations({ wiki, ddg, techHits, openAlex, crossref, pubmed });
+
   const sources = [];
-  if (wiki?.url) {
-    sources.push({ title: `${wiki.title} (Wikipedia)`, url: wiki.url });
+  for (const c of citations) {
+    sources.push({
+      title: `${c.title} (${c.sourceType}${c.year ? `, ${c.year}` : ''})`,
+      url: c.url,
+    });
   }
   if (wiki?.secondary?.url) {
     sources.push({ title: `${wiki.secondary.title} (Wikipedia)`, url: wiki.secondary.url });
-  }
-  if (ddg?.url) {
-    sources.push({ title: ddg.heading || 'DuckDuckGo Reference', url: ddg.url });
-  }
-  for (const h of techHits) {
-    sources.push({ title: `${h.title}${h.source ? ` (${h.source})` : ''}`, url: h.url });
-  }
-  for (const oa of openAlex) {
-    if (oa.url) sources.push({ title: `${oa.title} (OpenAlex)`, url: oa.url });
   }
   if (!wiki && wikidata[0]?.url) {
     sources.push({ title: `${wikidata[0].label} (Wikidata)`, url: wikidata[0].url });
@@ -857,14 +1175,22 @@ export async function searchWebLive(query, { includeWikipedia = true } = {}) {
       seen.add(s.url);
       return true;
     })
-    .slice(0, 5);
+    .slice(0, 6);
 
-  return {
+  const result = {
     wiki,
     ddg,
     techHits,
     openAlex,
+    crossref,
+    pubmed,
     wikidata,
+    citations,
     sources: uniqueSources,
   };
+
+  if (useCache && (wiki || ddg || techHits.length || citations.length)) {
+    setCachedSearch(cacheKey, result);
+  }
+  return result;
 }

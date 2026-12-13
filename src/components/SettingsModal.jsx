@@ -1,11 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { X, KeyRound, Globe, ShieldCheck, Cpu, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
+import { X, Server, Globe, ShieldCheck, Cpu, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import { api } from '../api.js';
+import { SmartInput } from './SmartInputs.jsx';
 
-export function SettingsModal({ isOpen, onClose, settings, onSave, workerHealth }) {
-  const [provider, setProvider] = useState(settings.provider || '');
-  const [apiKey, setApiKey] = useState(settings.apiKey || '');
-  const [ollamaUrl, setOllamaUrl] = useState(settings.ollamaUrl || 'http://127.0.0.1:11434');
+const BEST_PROVIDERS = new Set(['auto', 'gemini', 'openai', 'autonomous']);
+
+function normalizeProvider(p) {
+  if (p === 'chatgpt') return 'openai';
+  return BEST_PROVIDERS.has(p) ? p : 'auto';
+}
+
+export function SettingsModal({ isOpen, onClose, settings, onSave, healthInfo }) {
+  const [preferredProvider, setPreferredProvider] = useState(
+    normalizeProvider(settings.preferredProvider)
+  );
   const [model, setModel] = useState(settings.model || '');
   const [enableWebResearch, setEnableWebResearch] = useState(
     settings.enableWebResearch !== false
@@ -15,9 +23,7 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, workerHealth 
 
   useEffect(() => {
     if (isOpen) {
-      setProvider(settings.provider || '');
-      setApiKey(settings.apiKey || '');
-      setOllamaUrl(settings.ollamaUrl || 'http://127.0.0.1:11434');
+      setPreferredProvider(normalizeProvider(settings.preferredProvider));
       setModel(settings.model || '');
       setEnableWebResearch(settings.enableWebResearch !== false);
       setTestState(null);
@@ -26,11 +32,16 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, workerHealth 
 
   if (!isOpen) return null;
 
-  const handleTestKey = async () => {
+  const configured = healthInfo?.configuredProviders || {};
+
+  const handleTestServerProvider = async () => {
     setTesting(true);
     setTestState(null);
     try {
-      const res = await api.testLlm({ provider, apiKey, ollamaUrl, model });
+      const res = await api.testLlm({
+        provider: preferredProvider,
+        model: model.trim() || undefined,
+      });
       setTestState({ ok: res.ok, message: res.message });
     } catch (err) {
       setTestState({ ok: false, message: err.message || 'Verification failed.' });
@@ -39,12 +50,17 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, workerHealth 
     }
   };
 
+  const modelSuggestions =
+    preferredProvider === 'gemini'
+      ? ['gemini-2.5-flash', 'gemini-2.0-flash']
+      : preferredProvider === 'openai'
+      ? ['gpt-4o-mini', 'gpt-4o']
+      : [];
+
   const handleSave = (e) => {
     e.preventDefault();
     onSave({
-      provider: provider.trim(),
-      apiKey: apiKey.trim(),
-      ollamaUrl: ollamaUrl.trim() || 'http://127.0.0.1:11434',
+      preferredProvider,
       model: model.trim(),
       enableWebResearch,
     });
@@ -52,133 +68,181 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, workerHealth 
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-5">
-        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-5 w-5 text-indigo-600" />
-            <h3 className="text-base font-bold text-slate-900">AI Worker & Research Settings</h3>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+      <div className="nexora-panel w-full max-w-lg rounded-2xl p-6 space-y-5 text-slate-100">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-3.5">
+          <div className="flex items-center gap-2.5">
+            <Server className="h-5 w-5 text-cyan-400" />
+            <h3 className="text-base font-bold text-slate-100">
+              Server AI Worker &amp; Research Preferences
+            </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            aria-label="Close AI Settings"
+            className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <form onSubmit={handleSave} className="space-y-4">
-          <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600 flex items-start gap-2">
-            <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3.5 text-xs text-emerald-200 flex items-start gap-2.5 leading-relaxed">
+            <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
             <span>
-              The built-in <strong>Autonomous AI Worker</strong> researches any product via live Wikipedia, DuckDuckGo web snippets, and NLP spec extraction with zero API key. You can optionally connect local Ollama, Gemini, or OpenAI.
+              <strong>Security Enforced:</strong> Server API keys (<code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>) live exclusively in server-side environment variables and never in frontend code or browser storage.
             </span>
           </div>
 
-          {workerHealth?.ollamaAvailable && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 flex items-center gap-2">
-              <Cpu className="h-4 w-4 shrink-0" />
-              <span>
-                Local Ollama detected ({workerHealth.ollamaModels.join(', ')}) — automatically used when active!
-              </span>
-            </div>
-          )}
+          {/* Clickable 4 AI Worker Engine Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            {[
+              { id: 'auto', label: '1. Auto Hybrid', status: 'Smart Routing', cls: 'text-cyan-400' },
+              {
+                id: 'gemini',
+                label: '2. Google Gemini',
+                status: configured.gemini ? 'Configured' : 'Not Set',
+                cls: configured.gemini ? 'text-emerald-400' : 'text-slate-400',
+              },
+              {
+                id: 'openai',
+                label: '3. ChatGPT',
+                status: configured.openai ? 'Configured' : 'Not Set',
+                cls: configured.openai ? 'text-emerald-400' : 'text-slate-400',
+              },
+              { id: 'autonomous', label: '4. Autonomous', status: 'Always Active', cls: 'text-emerald-400' },
+            ].map((card) => {
+              const active = preferredProvider === card.id;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => {
+                    setPreferredProvider(card.id);
+                    setTestState(null);
+                  }}
+                  className={`rounded-xl border p-2.5 text-center transition-colors cursor-pointer ${
+                    active
+                      ? 'border-cyan-400/80 bg-cyan-500/15 shadow-sm'
+                      : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="text-[11px] text-slate-300 font-medium">{card.label}</div>
+                  <div className={`mt-0.5 font-semibold ${card.cls}`}>{card.status}</div>
+                </button>
+              );
+            })}
+          </div>
 
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-slate-700">
-              AI Worker Engine Mode
+            <label className="block text-xs font-semibold text-slate-300">
+              AI Worker Reasoning Engine (Top 4)
             </label>
             <select
-              value={provider}
-              onChange={(e) => setProvider(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              aria-label="AI Worker Reasoning Engine"
+              value={preferredProvider}
+              onChange={(e) => {
+                setPreferredProvider(e.target.value);
+                setTestState(null);
+              }}
+              className="w-full min-h-[42px] rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
             >
-              <option value="">Autonomous Web + NLP Worker (Zero-Config + Auto-Ollama)</option>
-              <option value="ollama">Local Ollama LLM (Free Offline AI)</option>
-              <option value="gemini">Google Gemini API</option>
-              <option value="openai">OpenAI API</option>
+              <option value="auto">Auto (Best Available AI + Autonomous Web Worker)</option>
+              <option value="gemini">Google Gemini (Cloud AI + Google Search Grounding)</option>
+              <option value="openai">ChatGPT (OpenAI GPT + Server API)</option>
+              <option value="autonomous">Autonomous Worker (Web + Academic + NLP Only)</option>
             </select>
           </div>
 
-          {(provider === 'gemini' || provider === 'openai') && (
+          {preferredProvider !== 'autonomous' ? (
             <div className="space-y-2">
-              <label className="block text-xs font-semibold text-slate-700">
-                API Key (stored locally in your browser)
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => {
-                    setApiKey(e.target.value);
-                    setTestState(null);
-                  }}
-                  placeholder={provider === 'gemini' ? 'AIza... or AQ....' : 'sk-...'}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
+              <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+                <div className="flex-1 space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    Optional Model Override
+                  </label>
+                  <SmartInput
+                    type="text"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder="Default (e.g. gemini-2.5-flash / gpt-4o-mini)"
+                    className="w-full min-h-[42px] rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
                 <button
                   type="button"
-                  onClick={handleTestKey}
-                  disabled={testing || !apiKey.trim()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                  onClick={handleTestServerProvider}
+                  disabled={testing}
+                  className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-4 py-2 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/25 disabled:opacity-50 cursor-pointer"
                 >
-                  {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Test Key
+                  {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cpu className="h-3.5 w-3.5" />}
+                  Test Engine
                 </button>
               </div>
-              {testState && (
-                <div
-                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs ${
-                    testState.ok
-                      ? 'bg-emerald-50 text-emerald-700'
-                      : 'bg-rose-50 text-rose-700'
-                  }`}
-                >
-                  {testState.ok ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span>{testState.message}</span>
+              {modelSuggestions.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-slate-400">Quick models:</span>
+                  {modelSuggestions.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setModel(m)}
+                      className={`rounded-lg border px-2 py-0.5 cursor-pointer transition-colors ${
+                        model === m
+                          ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                          : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
-          )}
-
-          {provider === 'ollama' && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-slate-700">Ollama URL</label>
-                <input
-                  type="text"
-                  value={ollamaUrl}
-                  onChange={(e) => setOllamaUrl(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-slate-700">Model (optional)</label>
-                <input
-                  type="text"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder={workerHealth?.ollamaModels?.[0] || 'llama3.2'}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
-                />
-              </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs">
+              <span className="text-slate-300">
+                Runs offline/web-grounded with zero API key needed.
+              </span>
+              <button
+                type="button"
+                onClick={handleTestServerProvider}
+                disabled={testing}
+                className="inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+              >
+                {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cpu className="h-3.5 w-3.5" />}
+                Test Engine
+              </button>
             </div>
           )}
 
-          <label className="flex items-center justify-between rounded-xl border border-slate-200 p-3 cursor-pointer">
+          {testState && (
+            <div
+              className={`flex items-center gap-2 rounded-xl px-3 py-2 text-xs ${
+                testState.ok
+                  ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
+              }`}
+            >
+              {testState.ok ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <AlertCircle className="h-4 w-4 shrink-0" />
+              )}
+              <span>{testState.message}</span>
+            </div>
+          )}
+
+          <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 cursor-pointer">
             <div className="flex items-center gap-2.5">
-              <Globe className="h-4 w-4 text-sky-600" />
+              <Globe className="h-4 w-4 text-cyan-400 shrink-0" />
               <div>
-                <div className="text-xs font-semibold text-slate-800">
-                  Live Web & Wikipedia Worker Lookup
+                <div className="text-xs font-semibold text-slate-200">
+                  Live Web &amp; Academic Research (OpenAlex, Crossref, PubMed, DDG)
                 </div>
-                <div className="text-[11px] text-slate-500">
-                  Fetch real-time specs, snippets & summaries for any unknown product
+                <div className="text-[11px] text-slate-400">
+                  Retrieves verifiable citations, specs, and publication dates during analysis
                 </div>
               </div>
             </div>
@@ -186,23 +250,23 @@ export function SettingsModal({ isOpen, onClose, settings, onSave, workerHealth 
               type="checkbox"
               checked={enableWebResearch}
               onChange={(e) => setEnableWebResearch(e.target.checked)}
-              className="h-4 w-4 accent-indigo-600"
+              className="h-4 w-4 accent-emerald-500"
             />
           </label>
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2.5 pt-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="min-h-[42px] rounded-xl border border-slate-700 px-4 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              className="nexora-btn-primary min-h-[42px] rounded-xl px-5 py-2 text-xs font-semibold cursor-pointer"
             >
-              Save Settings
+              Save Preferences
             </button>
           </div>
         </form>

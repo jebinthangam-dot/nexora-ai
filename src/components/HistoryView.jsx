@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { History, Search, Trash2, ArrowUpRight, Trophy, RefreshCw } from 'lucide-react';
 import { api } from '../api.js';
+import { SmartInput } from './SmartInputs.jsx';
 
 export function HistoryView({ onLoadDecision }) {
   const [items, setItems] = useState([]);
@@ -52,21 +53,21 @@ export function HistoryView({ onLoadDecision }) {
 
   return (
     <div className="space-y-6">
-      <div className="nexora-glass-card rounded-2xl p-6 space-y-4">
+      <div className="nexora-panel rounded-2xl p-4 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-              <History className="h-5 w-5 text-indigo-600" />
-              Decision History & SQLite Repository
+            <h2 className="text-base sm:text-lg font-bold text-slate-100 flex items-center gap-2">
+              <History className="h-5 w-5 text-cyan-400" />
+              <span>Decision History Repository</span>
             </h2>
-            <p className="text-sm text-slate-500">
-              Review, reload, re-weight, or manage previous comparative analyses stored in the database.
+            <p className="text-xs sm:text-sm text-slate-400">
+              Review, reload, re-weight, or manage saved comparative analyses in SQLite.
             </p>
           </div>
           <button
             type="button"
             onClick={fetchHistory}
-            className="inline-flex items-center gap-1.5 self-start rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="inline-flex min-h-[38px] items-center gap-1.5 self-start rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             Refresh
@@ -74,49 +75,55 @@ export function HistoryView({ onLoadDecision }) {
         </div>
 
         {/* Search & Filter */}
-        <form onSubmit={handleSearchSubmit} className="flex flex-wrap gap-3">
-          <div className="relative flex-1 min-w-[220px]">
-            <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-            <input
+        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row gap-2.5">
+          <div className="relative flex-1">
+            <Search className="absolute left-3 top-3 h-4 w-4 text-slate-400 pointer-events-none" />
+            <SmartInput
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search past decisions, products, or recommendations..."
-              className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+              placeholder="Search past decisions, options, or recommendations..."
+              className="w-full min-h-[42px] rounded-xl border border-slate-700 bg-slate-950 pl-9 pr-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
             />
           </div>
           <select
             value={domain}
             onChange={(e) => setDomain(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700"
+            className="min-h-[42px] rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200 focus:border-cyan-400 focus:outline-none"
           >
-            <option value="all">All Sectors</option>
-            <option value="career">Career & Education</option>
-            <option value="finance">Finance & Investing</option>
+            <option value="all">All Categories</option>
             <option value="smartphone">Smartphones</option>
             <option value="laptop">Laptops</option>
-            <option value="vehicle">Vehicles, Bikes & EVs</option>
-            <option value="cloud">Cloud & Software</option>
-            <option value="productivity">AI Tools & Productivity</option>
-            <option value="audio">Audio & Headphones</option>
+            <option value="vehicle">Cars</option>
+            <option value="transportation">Transportation &amp; Two-Wheelers</option>
+            <option value="education">Education &amp; Degrees</option>
+            <option value="career">Career &amp; Job Decisions</option>
+            <option value="healthcare">Healthcare &amp; Medical</option>
+            <option value="insurance">Insurance Policies</option>
+            <option value="finance">Financial Products</option>
+            <option value="cloud">Cloud &amp; Software</option>
+            <option value="productivity">AI Tools &amp; Productivity</option>
+            <option value="audio">Audio &amp; Headphones</option>
             <option value="general">General</option>
           </select>
           <button
             type="submit"
-            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800"
+            className="nexora-btn-primary min-h-[42px] rounded-xl px-4 py-2 text-sm font-semibold cursor-pointer"
           >
             Search
           </button>
         </form>
 
         {error && (
-          <div className="rounded-lg bg-rose-50 p-3 text-xs text-rose-700">{error}</div>
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+            {error}
+          </div>
         )}
 
         {loading ? (
-          <div className="py-12 text-center text-sm text-slate-500">Loading saved decisions...</div>
+          <div className="py-12 text-center text-sm text-slate-400">Loading saved decisions...</div>
         ) : items.length === 0 ? (
-          <div className="py-12 text-center text-sm text-slate-500">
+          <div className="py-12 text-center text-sm text-slate-400">
             No saved decisions matched your query. Run a new comparison to store one!
           </div>
         ) : (
@@ -125,14 +132,14 @@ export function HistoryView({ onLoadDecision }) {
               <div
                 key={item.id}
                 onClick={() => handleOpen(item.id)}
-                className="group cursor-pointer rounded-xl border border-slate-200 bg-slate-50/50 p-4 transition hover:border-indigo-300 hover:bg-white hover:shadow-sm"
+                className="group cursor-pointer rounded-xl border border-slate-800 bg-slate-950/75 p-4 transition hover:border-cyan-500/50 hover:bg-slate-900"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="space-y-1 min-w-0">
-                    <span className="inline-block rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                    <span className="inline-block rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-300">
                       {item.domainLabel}
                     </span>
-                    <h3 className="truncate text-sm font-bold text-slate-900 group-hover:text-indigo-700">
+                    <h3 className="truncate text-sm font-bold text-slate-100 group-hover:text-cyan-300">
                       {item.title}
                     </h3>
                   </div>
@@ -140,24 +147,24 @@ export function HistoryView({ onLoadDecision }) {
                     type="button"
                     onClick={(e) => handleDelete(item.id, e)}
                     aria-label="Delete decision"
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
                 </div>
 
                 {item.description && (
-                  <p className="mt-2 line-clamp-2 text-xs text-slate-600">{item.description}</p>
+                  <p className="mt-2 line-clamp-2 text-xs text-slate-400">{item.description}</p>
                 )}
 
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-3 text-xs">
-                  <div className="flex items-center gap-1.5 font-semibold text-emerald-700">
-                    <Trophy className="h-3.5 w-3.5" />
-                    <span>{item.recommendedOption}</span>
-                    <span className="text-slate-400 font-normal">({item.recommendedScore}/100)</span>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-3 text-xs">
+                  <div className="flex items-center gap-1.5 font-semibold text-emerald-300 min-w-0">
+                    <Trophy className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{item.recommendedOption}</span>
+                    <span className="text-slate-400 font-normal shrink-0">({item.recommendedScore}/100)</span>
                   </div>
-                  <div className="flex items-center gap-1 font-semibold text-indigo-600">
-                    <span>Open Dashboard</span>
+                  <div className="flex items-center gap-1 font-semibold text-cyan-300 shrink-0">
+                    <span>Open Report</span>
                     <ArrowUpRight className="h-3.5 w-3.5" />
                   </div>
                 </div>

@@ -59,8 +59,10 @@ export class WorkerManager extends EventEmitter {
     };
 
     try {
+      const pastDecisions = this.db ? this.db.listFullDecisions(35) : [];
       const analysis = await runDecisionPipeline({
         ...payload,
+        pastDecisions,
         onProgress: ({ stage, stageIndex, message }) => setStage(stage, stageIndex, message),
         onLog: pushLog,
       });
